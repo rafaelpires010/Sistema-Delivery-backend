@@ -24,8 +24,19 @@ describe("calcularCustoMedio", () => {
     expect(r.toFixed(6)).toBe("0.050000");
   });
 
-  it("com saldo exatamente compensando a entrada, não divide por zero", () => {
+  it("saldo negativo que compensa a entrada tambem cai na guarda 1", () => {
+    // Saldo -500 é <= 0, então dispara a guarda 1 antes do denominador
+    // ser calculado. Este teste re-cobre a guarda 1, não a guarda 2.
     const r = calcularCustoMedio(D(-500), D("0.042"), D(500), D("0.050"));
+    expect(r.toFixed(6)).toBe("0.050000");
+  });
+
+  it("guarda defensiva: denominador zero com qtdEntrada fora de dominio", () => {
+    // Saldo positivo 500, entrada negativa -500 => denominador = 0.
+    // Saldo > 0 contorna a guarda 1, e o denominador zero dispara a guarda 2.
+    // aplicarMovimentos nunca produz qtdEntrada negativa, mas a guarda existe
+    // para travar o comportamento se essa pré-condição for quebrada no futuro.
+    const r = calcularCustoMedio(D(500), D("0.042"), D(-500), D("0.050"));
     expect(r.toFixed(6)).toBe("0.050000");
   });
 

@@ -7,12 +7,15 @@ import { Prisma } from "@prisma/client";
  *   novoMedio = (saldo * medio + qtdEntrada * custoEntrada)
  *               / (saldo + qtdEntrada)
  *
- * Guarda de saldo não-positivo: se o saldo é zero ou negativo, a
+ * Guarda 1 — saldo não-positivo: se o saldo é zero ou negativo, a
  * ponderação acima não tem sentido — não existe estoque físico anterior
- * cujo custo médio pese. Pior, com saldo negativo o denominador pode
- * encolher ou zerar e produzir um custo absurdo que envenena o CMV de
- * todos os relatórios seguintes. Nesse caso o custo da entrada passa a
- * ser a média, sem ponderação.
+ * cujo custo médio pese. Nesse caso o custo da entrada passa a ser a
+ * média, sem ponderação.
+ *
+ * Guarda 2 — denominador zero: protege contra qtdEntrada fora de domínio
+ * (negativa), condição que o chamador atual (aplicarMovimentos) nunca
+ * produz, mas a guarda existe como defesa contra quebra futura dessa
+ * pré-condição. Também retorna o custo da entrada.
  */
 export function calcularCustoMedio(
   saldoAtual: Prisma.Decimal,
