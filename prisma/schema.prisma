@@ -78,6 +78,7 @@ model Order {
   statuses         Order_Status[]
   venda            Venda?
   order_user       Order_User?
+  stockMovements   StockMovement[]
 }
 
 model Order_Product {
@@ -147,6 +148,10 @@ model Tenant {
   formasPagamento     formasPagamento[]
   tenantsFaturamento  TenantsFaturamento?
   complements         Complements[]
+  insumos             Insumo[]
+  fichasTecnicas      FichaTecnica[]
+  stocks              Stock[]
+  stockMovements      StockMovement[]
 }
 
 model TenantInfo {
@@ -233,6 +238,7 @@ model Product {
   orders       Order_Product[]
   complements  Complements[]
   Complement   Complement[]
+  fichaTecnica FichaTecnica?
 }
 
 model Complements {
@@ -388,4 +394,94 @@ model UserRole {
   role   Roles  @relation(fields: [codigo], references: [codigo])
 
   @@id([userId, codigo])
+}
+
+enum TipoMovimento {
+  ENTRADA_COMPRA
+  SAIDA_VENDA
+  ESTORNO_CANCELAMENTO
+  PERDA
+  AJUSTE_INVENTARIO
+  PRODUCAO_CONSUMO
+  PRODUCAO_ENTRADA
+}
+
+model Insumo {
+  id            Int      @id @default(autoincrement())
+  tenant        Tenant   @relation(fields: [tenantId], references: [id])
+  tenantId      Int
+  nome          String
+  unidadeBase   String
+  estoqueMinimo Decimal  @default(0) @db.Decimal(18, 6)
+  ativo         Boolean  @default(true)
+  created_at    DateTime @default(now())
+  updated_at    DateTime @updatedAt
+
+  saldo         Stock?
+  movimentos    StockMovement[]
+  usadoEmFichas FichaTecnicaItem[]
+  fichaPropria  FichaTecnica?      @relation("FichaDoInsumo")
+
+  @@unique([tenantId, nome])
+  @@index([tenantId])
+}
+
+model FichaTecnica {
+  id         Int      @id @default(autoincrement())
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  tenantId   Int
+  product    Product? @relation(fields: [productId], references: [id])
+  productId  Int?     @unique
+  insumo     Insumo?  @relation("FichaDoInsumo", fields: [insumoId], references: [id])
+  insumoId   Int?     @unique
+  rendimento Decimal  @default(1) @db.Decimal(18, 6)
+  itens      FichaTecnicaItem[]
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([tenantId])
+}
+
+model FichaTecnicaItem {
+  id         Int          @id @default(autoincrement())
+  ficha      FichaTecnica @relation(fields: [fichaId], references: [id], onDelete: Cascade)
+  fichaId    Int
+  insumo     Insumo       @relation(fields: [insumoId], references: [id])
+  insumoId   Int
+  quantidade Decimal      @db.Decimal(18, 6)
+
+  @@unique([fichaId, insumoId])
+}
+
+model Stock {
+  id         Int      @id @default(autoincrement())
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  tenantId   Int
+  insumo     Insumo   @relation(fields: [insumoId], references: [id])
+  insumoId   Int      @unique
+  quantidade Decimal  @default(0) @db.Decimal(18, 6)
+  custoMedio Decimal  @default(0) @db.Decimal(18, 6)
+  updated_at DateTime @updatedAt
+
+  @@index([tenantId])
+}
+
+model StockMovement {
+  id            Int           @id @default(autoincrement())
+  tenant        Tenant        @relation(fields: [tenantId], references: [id])
+  tenantId      Int
+  insumo        Insumo        @relation(fields: [insumoId], references: [id])
+  insumoId      Int
+  tipo          TipoMovimento
+  quantidade    Decimal       @db.Decimal(18, 6)
+  custoUnitario Decimal       @db.Decimal(18, 6)
+  saldoApos     Decimal       @db.Decimal(18, 6)
+  order         Order?        @relation(fields: [orderId], references: [id])
+  orderId       Int?
+  motivo        String?
+  userTenantId  Int?
+  created_at    DateTime      @default(now())
+
+  @@unique([orderId, insumoId, tipo])
+  @@index([tenantId, insumoId, created_at])
 }
