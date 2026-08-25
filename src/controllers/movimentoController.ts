@@ -250,17 +250,34 @@ export const registrarAjuste = async (req: Request, res: Response) => {
  * do ajuste de inventário (ver registrarAjuste). Ler fora da transação
  * cozinharia um custoMedio que um movimento concorrente já pode ter mudado
  * até o commit, silenciosamente.
+ *
+ * FIX ROUND 2: a trava aqui precisa cobrir o MESMO conjunto de insumos, na
+ * MESMA ordem, que aplicarMovimentos vai travar logo em seguida — consumidos
+ * + produzido, ascendente por insumoId. Travar só os consumidos aqui e deixar
+ * o produzido ser travado por último (por aplicarMovimentos, dentro do seu
+ * próprio conjunto maior) quebra a ordem global de aquisição sempre que o id
+ * do produzido não é o maior do conjunto: duas produções concorrentes e
+ * mutuamente dependentes (A produz P1 consumindo P2, B produz P2 consumindo
+ * P1) travariam em sentidos opostos e deadlockariam. O detectarCiclo da Task
+ * 9 barra esse cenário hoje na criação da ficha, mas uma garantia de deadlock
+ * não deveria depender de outra camada continuar correta — por isso o
+ * produzido entra no mesmo SELECT FOR UPDATE abaixo, mesmo sem precisar do
+ * custo dele.
  */
 async function custoDaProducao(
   tx: Prisma.TransactionClient,
   tenantId: number,
   itens: { insumoId: number; quantidade: Prisma.Decimal }[],
+  insumoProduzidoId: number,
   vezes: Prisma.Decimal,
   rendimento: Prisma.Decimal
 ): Promise<Prisma.Decimal> {
-  // Ordem ascendente por insumoId: mesma convenção de aplicarMovimentos,
-  // evita deadlock com travas adquiridas em ordem diferente.
-  const ids = [...new Set(itens.map((i) => i.insumoId))].sort((a, b) => a - b);
+  // Ordem ascendente por insumoId sobre o conjunto COMPLETO (consumidos +
+  // produzido) — mesma convenção e mesmo conjunto que aplicarMovimentos usa
+  // logo depois, para que a sequência de aquisição de travas seja idêntica.
+  const ids = [...new Set([...itens.map((i) => i.insumoId), insumoProduzidoId])].sort(
+    (a, b) => a - b
+  );
 
   const custoPorInsumo = new Map<number, Prisma.Decimal>();
   for (const id of ids) {
@@ -326,6 +343,7 @@ export const registrarProducao = async (req: Request, res: Response) => {
           tx,
           ctx.tenant.id,
           ficha.itens,
+          ctx.insumo.id,
           vezes,
           ficha.rendimento
         );
