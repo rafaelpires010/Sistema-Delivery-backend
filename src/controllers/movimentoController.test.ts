@@ -493,6 +493,66 @@ describe("movimentoController (integração)", () => {
       expect(res.statusCode).toBe(400);
       expect(res.body.error).toBe("execucoes deve ser maior que zero.");
     });
+
+    it("falha no meio da transação não deixa nenhuma perna persistida (nem consumo, nem entrada)", async () => {
+      const t = await montarTenant("test-mov-t1");
+      // Criados nesta ordem para que farinhaBoa tenha o menor insumoId e
+      // fermentoRuim o segundo menor: aplicarMovimentos processa em ordem
+      // ascendente de insumoId, então farinhaBoa é aplicada (sem erro,
+      // ainda não commitada) ANTES de fermentoRuim estourar a coluna
+      // Decimal(18,6) do razão (12 dígitos inteiros no máximo).
+      const farinhaBoa = await montarInsumo(t.id, "Farinha boa");
+      const fermentoRuim = await montarInsumo(t.id, "Fermento estourado");
+      const paoPronto = await montarInsumo(t.id, "Pão pronto");
+
+      await prismaTest.stock.create({
+        data: { tenantId: t.id, insumoId: farinhaBoa.id, quantidade: D(1000000), custoMedio: D("0.01") },
+      });
+      await prismaTest.stock.create({
+        data: { tenantId: t.id, insumoId: fermentoRuim.id, quantidade: D(1000000), custoMedio: D("0.10") },
+      });
+
+      await prismaTest.fichaTecnica.create({
+        data: {
+          tenantId: t.id,
+          insumoId: paoPronto.id,
+          rendimento: D(1),
+          itens: {
+            create: [
+              { insumoId: farinhaBoa.id, quantidade: D("1") },
+              // 10000 * execucoes(1e8) = 1e12 (13 dígitos): estoura o
+              // Decimal(18,6) do razão (máx. 12 dígitos inteiros) de forma
+              // determinística, um erro genuíno do Postgres, não um mock.
+              { insumoId: fermentoRuim.id, quantidade: D("10000") },
+            ],
+          },
+        },
+      });
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: paoPronto.id, execucoes: "100000000" },
+      };
+      const res = mockRes();
+      await registrarProducao(req, res);
+
+      expect(res.statusCode).toBe(500);
+      expect(res.body.error).toBe("Erro ao registrar produção interna.");
+
+      // Nem a perna da farinha (processada antes do estouro, mas na mesma
+      // transação), nem a do fermento, nem a entrada do pão sobreviveram:
+      // rollback é tudo-ou-nada.
+      expect(await prismaTest.stockMovement.count()).toBe(0);
+
+      const saldoFarinha = await prismaTest.stock.findUnique({ where: { insumoId: farinhaBoa.id } });
+      expect(saldoFarinha!.quantidade.toString()).toBe("1000000");
+
+      const saldoFermento = await prismaTest.stock.findUnique({ where: { insumoId: fermentoRuim.id } });
+      expect(saldoFermento!.quantidade.toString()).toBe("1000000");
+
+      const saldoPao = await prismaTest.stock.findUnique({ where: { insumoId: paoPronto.id } });
+      expect(saldoPao).toBeNull();
+    });
   });
 
   describe("listarMovimentos", () => {

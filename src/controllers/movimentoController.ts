@@ -182,51 +182,96 @@ export const registrarAjuste = async (req: Request, res: Response) => {
     const ctx = await contexto(tenantSlug, parseId(insumoId));
     if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
 
-    const saldo = await prisma.stock.findUnique({ where: { insumoId: ctx.insumo.id } });
-    const saldoSistema = saldo?.quantidade ?? new Prisma.Decimal(0);
-    const diferenca = calcularAjuste(saldoSistema, contada);
+    // FIX ROUND 1: a leitura do saldo PRECISA acontecer dentro da mesma
+    // transação que grava o ajuste, sob "FOR UPDATE" — ler fora e escrever
+    // depois (TOCTOU) deixa invisível um movimento concorrente que mude o
+    // saldo nesse intervalo, e o ajuste para de refletir a contagem física
+    // real (a única coisa que ele promete). Este é o mesmo padrão que
+    // aplicarMovimentos.ts documenta (linhas 34-49) como razão de existir
+    // do FOR UPDATE; o segundo FOR UPDATE que aplicarMovimentos faz por
+    // dentro é redundante mas inofensivo — a transação já detém a trava.
+    const resultado = await prisma.$transaction(
+      async (tx) => {
+        const [linha] = await tx.$queryRaw<
+          { quantidade: Prisma.Decimal; custoMedio: Prisma.Decimal }[]
+        >`
+          SELECT quantidade, "custoMedio" FROM "Stock"
+          WHERE "insumoId" = ${ctx.insumo.id}
+          FOR UPDATE
+        `;
+        // Stock pode ainda não existir (ajuste sem saldo prévio): trata como
+        // saldo zero, sem falhar — não há linha física para travar aqui.
+        const saldoSistema = linha ? new Prisma.Decimal(linha.quantidade) : new Prisma.Decimal(0);
+        const custoMedioAtual = linha
+          ? new Prisma.Decimal(linha.custoMedio)
+          : new Prisma.Decimal(0);
+        const diferenca = calcularAjuste(saldoSistema, contada);
 
-    if (diferenca.isZero()) {
-      return res.json({ ok: true, diferenca: "0", observacao: "Sem divergência." });
-    }
+        if (diferenca.isZero()) {
+          return { diferenca, aplicado: false as const };
+        }
 
-    await prisma.$transaction((tx) =>
-      aplicarMovimentos(
-        tx,
-        [
-          {
-            insumoId: ctx.insumo.id,
-            quantidade: diferenca,
-            tipo: "AJUSTE_INVENTARIO",
-            // AJUSTE positivo é uma entrada e precisa de custoUnitario; usamos
-            // o custo médio vigente do insumo (ou 0 se ainda não há saldo).
-            // Em ajuste negativo esse valor é ignorado por aplicarMovimentos
-            // (saída consome ao custo vigente).
-            custoUnitario: saldo?.custoMedio ?? new Prisma.Decimal(0),
-          },
-        ],
-        { tenantId: ctx.tenant.id, motivo: motivo.trim() }
-      )
+        await aplicarMovimentos(
+          tx,
+          [
+            {
+              insumoId: ctx.insumo.id,
+              quantidade: diferenca,
+              tipo: "AJUSTE_INVENTARIO",
+              // AJUSTE positivo é uma entrada e precisa de custoUnitario; usamos
+              // o custo médio vigente do insumo, lido sob a mesma trava acima
+              // (ou 0 se ainda não há saldo). Em ajuste negativo esse valor é
+              // ignorado por aplicarMovimentos (saída consome ao custo vigente).
+              custoUnitario: custoMedioAtual,
+            },
+          ],
+          { tenantId: ctx.tenant.id, motivo: motivo.trim() }
+        );
+        return { diferenca, aplicado: true as const };
+      },
+      { timeout: 15000 }
     );
 
-    return res.status(201).json({ ok: true, diferenca: diferenca.toString() });
+    if (!resultado.aplicado) {
+      return res.json({ ok: true, diferenca: "0", observacao: "Sem divergência." });
+    }
+    return res.status(201).json({ ok: true, diferenca: resultado.diferenca.toString() });
   } catch (e) {
     console.error("Erro ao registrar ajuste de inventário:", e);
     return res.status(500).json({ error: "Erro ao registrar ajuste de inventário." });
   }
 };
 
-/** Custo unitário do produzido = custo dos insumos consumidos / rendimento total. */
+/**
+ * Custo unitário do produzido = custo dos insumos consumidos / rendimento total.
+ *
+ * FIX ROUND 1: precisa rodar DENTRO da mesma transação que vai gravar o
+ * consumo e a entrada, lendo o custoMedio sob "FOR UPDATE" — a mesma razão
+ * do ajuste de inventário (ver registrarAjuste). Ler fora da transação
+ * cozinharia um custoMedio que um movimento concorrente já pode ter mudado
+ * até o commit, silenciosamente.
+ */
 async function custoDaProducao(
+  tx: Prisma.TransactionClient,
   tenantId: number,
   itens: { insumoId: number; quantidade: Prisma.Decimal }[],
   vezes: Prisma.Decimal,
   rendimento: Prisma.Decimal
 ): Promise<Prisma.Decimal> {
-  const saldos = await prisma.stock.findMany({
-    where: { tenantId, insumoId: { in: itens.map((i) => i.insumoId) } },
-  });
-  const custoPorInsumo = new Map(saldos.map((s) => [s.insumoId, s.custoMedio]));
+  // Ordem ascendente por insumoId: mesma convenção de aplicarMovimentos,
+  // evita deadlock com travas adquiridas em ordem diferente.
+  const ids = [...new Set(itens.map((i) => i.insumoId))].sort((a, b) => a - b);
+
+  const custoPorInsumo = new Map<number, Prisma.Decimal>();
+  for (const id of ids) {
+    const [linha] = await tx.$queryRaw<{ custoMedio: Prisma.Decimal }[]>`
+      SELECT "custoMedio" FROM "Stock"
+      WHERE "insumoId" = ${id} AND "tenantId" = ${tenantId}
+      FOR UPDATE
+    `;
+    // Insumo sem Stock ainda (nunca teve entrada): custo zero, sem falhar.
+    custoPorInsumo.set(id, linha ? new Prisma.Decimal(linha.custoMedio) : new Prisma.Decimal(0));
+  }
 
   let total = new Prisma.Decimal(0);
   for (const i of itens) {
@@ -270,34 +315,45 @@ export const registrarProducao = async (req: Request, res: Response) => {
         .json({ error: "Insumo não tem ficha de produção cadastrada." });
     }
 
-    const consumos = ficha.itens.map((i) => ({
-      insumoId: i.insumoId,
-      quantidade: i.quantidade.mul(vezes).negated(),
-      tipo: "PRODUCAO_CONSUMO" as const,
-    }));
+    // FIX ROUND 1: custoDaProducao entra na mesma transação que aplica os
+    // movimentos — ver o comentário na função. As duas pernas continuam
+    // atômicas entre si (já eram); o que muda é que o custo que alimenta a
+    // perna de entrada agora vem de uma leitura travada, não de uma leitura
+    // solta antes da transação abrir.
+    const resultado = await prisma.$transaction(
+      async (tx) => {
+        const custoUnitario = await custoDaProducao(
+          tx,
+          ctx.tenant.id,
+          ficha.itens,
+          vezes,
+          ficha.rendimento
+        );
 
-    const custoUnitario = await custoDaProducao(
-      ctx.tenant.id,
-      ficha.itens,
-      vezes,
-      ficha.rendimento
-    );
+        const consumos = ficha.itens.map((i) => ({
+          insumoId: i.insumoId,
+          quantidade: i.quantidade.mul(vezes).negated(),
+          tipo: "PRODUCAO_CONSUMO" as const,
+        }));
 
-    const producao = {
-      insumoId: ctx.insumo.id,
-      quantidade: ficha.rendimento.mul(vezes),
-      tipo: "PRODUCAO_ENTRADA" as const,
-      custoUnitario,
-    };
+        const producao = {
+          insumoId: ctx.insumo.id,
+          quantidade: ficha.rendimento.mul(vezes),
+          tipo: "PRODUCAO_ENTRADA" as const,
+          custoUnitario,
+        };
 
-    await prisma.$transaction((tx) =>
-      aplicarMovimentos(tx, [...consumos, producao], { tenantId: ctx.tenant.id })
+        await aplicarMovimentos(tx, [...consumos, producao], { tenantId: ctx.tenant.id });
+
+        return { custoUnitario, quantidadeProduzida: producao.quantidade };
+      },
+      { timeout: 15000 }
     );
 
     return res.status(201).json({
       ok: true,
-      produzido: producao.quantidade.toString(),
-      custoUnitario: custoUnitario.toString(),
+      produzido: resultado.quantidadeProduzida.toString(),
+      custoUnitario: resultado.custoUnitario.toString(),
     });
   } catch (e) {
     console.error("Erro ao registrar produção interna:", e);
