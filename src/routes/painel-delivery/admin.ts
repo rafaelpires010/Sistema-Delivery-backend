@@ -109,6 +109,13 @@ import {
   salvarFicha,
   salvarFichaDeInsumo,
 } from "../../controllers/fichaTecnicaController";
+import {
+  registrarEntrada,
+  registrarPerda,
+  registrarAjuste,
+  registrarProducao,
+  listarMovimentos,
+} from "../../controllers/movimentoController";
 
 const router = Router();
 
@@ -342,5 +349,12 @@ router.put(
   verifyJWT,
   salvarFichaDeInsumo
 );
+
+// Rotas Movimentos de Estoque (entrada, perda, ajuste, produção e extrato)
+router.post("/:tenantSlug/estoque/entrada", verifyJWT, registrarEntrada);
+router.post("/:tenantSlug/estoque/perda", verifyJWT, registrarPerda);
+router.post("/:tenantSlug/estoque/ajuste", verifyJWT, registrarAjuste);
+router.post("/:tenantSlug/estoque/producao", verifyJWT, registrarProducao);
+router.get("/:tenantSlug/estoque/movimentos", verifyJWT, listarMovimentos);
 
 export default router;

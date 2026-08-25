@@ -1,0 +1,362 @@
+import { Request, Response } from "express";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../lib/prisma";
+import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
+
+/** `null` se `valor` não representar um decimal finito válido. */
+function parseDecimal(valor: unknown): Prisma.Decimal | null {
+  if (typeof valor !== "string" && typeof valor !== "number") return null;
+  try {
+    const d = new Prisma.Decimal(valor);
+    if (!d.isFinite()) return null;
+    return d;
+  } catch {
+    return null;
+  }
+}
+
+/** `null` se `valor` não representar um id inteiro válido. */
+function parseId(valor: unknown): number | null {
+  if (typeof valor !== "string" && typeof valor !== "number") return null;
+  const n = Number(valor);
+  return Number.isInteger(n) ? n : null;
+}
+
+async function tenantPorSlug(slug: string) {
+  return prisma.tenant.findUnique({ where: { slug } });
+}
+
+/** Converte embalagem para unidade base: 2 caixas x 10.000 g = 20.000 g. */
+export function quantidadeDaEntrada(
+  quantidadeEmbalagem: Prisma.Decimal,
+  fatorConversao: Prisma.Decimal
+): Prisma.Decimal {
+  return quantidadeEmbalagem.mul(fatorConversao);
+}
+
+/**
+ * O movimento de ajuste de inventário grava a DIFERENÇA entre a contagem
+ * física e o saldo do sistema, nunca o total contado. Gravar o total
+ * quebraria a invariante central do subsistema: SUM(razão) == saldo.
+ */
+export function calcularAjuste(
+  saldoSistema: Prisma.Decimal,
+  quantidadeContada: Prisma.Decimal
+): Prisma.Decimal {
+  return quantidadeContada.sub(saldoSistema);
+}
+
+type Contexto =
+  | { erro: string; status: 404 }
+  | { tenant: { id: number }; insumo: { id: number } };
+
+/** Resolve tenant e insumo (ambos escopados ao mesmo tenant) a partir do slug e do id enviado. */
+async function contexto(
+  tenantSlug: string,
+  insumoId: number | null
+): Promise<Contexto> {
+  const tenant = await tenantPorSlug(tenantSlug);
+  if (!tenant) return { erro: "Tenant não encontrado.", status: 404 };
+  if (insumoId === null) return { erro: "Insumo não encontrado.", status: 404 };
+
+  const insumo = await prisma.insumo.findFirst({
+    where: { id: insumoId, tenantId: tenant.id },
+  });
+  if (!insumo) return { erro: "Insumo não encontrado.", status: 404 };
+  return { tenant, insumo };
+}
+
+export const registrarEntrada = async (req: Request, res: Response) => {
+  try {
+    const { tenantSlug } = req.params;
+    const { insumoId, quantidade, fatorConversao, custoTotal } = req.body as {
+      insumoId?: unknown;
+      quantidade?: unknown;
+      fatorConversao?: unknown;
+      custoTotal?: unknown;
+    };
+
+    const qtdEmbalagem = parseDecimal(quantidade);
+    if (!qtdEmbalagem || qtdEmbalagem.lessThanOrEqualTo(0)) {
+      return res.status(400).json({ error: "quantidade deve ser maior que zero." });
+    }
+
+    const fator = parseDecimal(fatorConversao ?? "1");
+    if (!fator || fator.lessThanOrEqualTo(0)) {
+      return res.status(400).json({ error: "fatorConversao deve ser maior que zero." });
+    }
+
+    const custoTotalParsed = parseDecimal(custoTotal);
+    if (!custoTotalParsed || custoTotalParsed.lessThan(0)) {
+      return res.status(400).json({ error: "custoTotal inválido." });
+    }
+
+    const ctx = await contexto(tenantSlug, parseId(insumoId));
+    if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
+
+    const qtd = quantidadeDaEntrada(qtdEmbalagem, fator);
+    const custoUnitario = custoTotalParsed.div(qtd);
+
+    await prisma.$transaction((tx) =>
+      aplicarMovimentos(
+        tx,
+        [
+          {
+            insumoId: ctx.insumo.id,
+            quantidade: qtd,
+            tipo: "ENTRADA_COMPRA",
+            custoUnitario,
+          },
+        ],
+        { tenantId: ctx.tenant.id }
+      )
+    );
+
+    return res.status(201).json({
+      ok: true,
+      quantidade: qtd.toString(),
+      custoUnitario: custoUnitario.toString(),
+    });
+  } catch (e) {
+    console.error("Erro ao registrar entrada de estoque:", e);
+    return res.status(500).json({ error: "Erro ao registrar entrada de estoque." });
+  }
+};
+
+export const registrarPerda = async (req: Request, res: Response) => {
+  try {
+    const { tenantSlug } = req.params;
+    const { insumoId, quantidade, motivo } = req.body as {
+      insumoId?: unknown;
+      quantidade?: unknown;
+      motivo?: unknown;
+    };
+
+    if (typeof motivo !== "string" || !motivo.trim()) {
+      return res.status(400).json({ error: "Motivo é obrigatório em perda." });
+    }
+
+    const qtd = parseDecimal(quantidade);
+    if (!qtd || qtd.lessThanOrEqualTo(0)) {
+      return res.status(400).json({ error: "quantidade deve ser maior que zero." });
+    }
+
+    const ctx = await contexto(tenantSlug, parseId(insumoId));
+    if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
+
+    await prisma.$transaction((tx) =>
+      aplicarMovimentos(
+        tx,
+        [{ insumoId: ctx.insumo.id, quantidade: qtd.negated(), tipo: "PERDA" }],
+        { tenantId: ctx.tenant.id, motivo: motivo.trim() }
+      )
+    );
+
+    return res.status(201).json({ ok: true, quantidade: qtd.negated().toString() });
+  } catch (e) {
+    console.error("Erro ao registrar perda de estoque:", e);
+    return res.status(500).json({ error: "Erro ao registrar perda de estoque." });
+  }
+};
+
+export const registrarAjuste = async (req: Request, res: Response) => {
+  try {
+    const { tenantSlug } = req.params;
+    const { insumoId, quantidadeContada, motivo } = req.body as {
+      insumoId?: unknown;
+      quantidadeContada?: unknown;
+      motivo?: unknown;
+    };
+
+    if (typeof motivo !== "string" || !motivo.trim()) {
+      return res.status(400).json({ error: "Motivo é obrigatório em ajuste." });
+    }
+
+    const contada = parseDecimal(quantidadeContada);
+    if (!contada || contada.lessThan(0)) {
+      return res
+        .status(400)
+        .json({ error: "quantidadeContada deve ser um decimal maior ou igual a zero." });
+    }
+
+    const ctx = await contexto(tenantSlug, parseId(insumoId));
+    if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
+
+    const saldo = await prisma.stock.findUnique({ where: { insumoId: ctx.insumo.id } });
+    const saldoSistema = saldo?.quantidade ?? new Prisma.Decimal(0);
+    const diferenca = calcularAjuste(saldoSistema, contada);
+
+    if (diferenca.isZero()) {
+      return res.json({ ok: true, diferenca: "0", observacao: "Sem divergência." });
+    }
+
+    await prisma.$transaction((tx) =>
+      aplicarMovimentos(
+        tx,
+        [
+          {
+            insumoId: ctx.insumo.id,
+            quantidade: diferenca,
+            tipo: "AJUSTE_INVENTARIO",
+            // AJUSTE positivo é uma entrada e precisa de custoUnitario; usamos
+            // o custo médio vigente do insumo (ou 0 se ainda não há saldo).
+            // Em ajuste negativo esse valor é ignorado por aplicarMovimentos
+            // (saída consome ao custo vigente).
+            custoUnitario: saldo?.custoMedio ?? new Prisma.Decimal(0),
+          },
+        ],
+        { tenantId: ctx.tenant.id, motivo: motivo.trim() }
+      )
+    );
+
+    return res.status(201).json({ ok: true, diferenca: diferenca.toString() });
+  } catch (e) {
+    console.error("Erro ao registrar ajuste de inventário:", e);
+    return res.status(500).json({ error: "Erro ao registrar ajuste de inventário." });
+  }
+};
+
+/** Custo unitário do produzido = custo dos insumos consumidos / rendimento total. */
+async function custoDaProducao(
+  tenantId: number,
+  itens: { insumoId: number; quantidade: Prisma.Decimal }[],
+  vezes: Prisma.Decimal,
+  rendimento: Prisma.Decimal
+): Promise<Prisma.Decimal> {
+  const saldos = await prisma.stock.findMany({
+    where: { tenantId, insumoId: { in: itens.map((i) => i.insumoId) } },
+  });
+  const custoPorInsumo = new Map(saldos.map((s) => [s.insumoId, s.custoMedio]));
+
+  let total = new Prisma.Decimal(0);
+  for (const i of itens) {
+    const custo = custoPorInsumo.get(i.insumoId) ?? new Prisma.Decimal(0);
+    total = total.add(i.quantidade.mul(vezes).mul(custo));
+  }
+
+  const rendimentoTotal = rendimento.mul(vezes);
+  return rendimentoTotal.isZero() ? new Prisma.Decimal(0) : total.div(rendimentoTotal);
+}
+
+/**
+ * Produção interna: consome a ficha do insumo produzido e gera saldo dele.
+ * Duas pernas no mesmo movimento — PRODUCAO_CONSUMO negativo em cada
+ * insumo da ficha, e PRODUCAO_ENTRADA positivo no insumo produzido —
+ * aplicadas na mesma transação. Uma sem a outra corromperia o estoque.
+ */
+export const registrarProducao = async (req: Request, res: Response) => {
+  try {
+    const { tenantSlug } = req.params;
+    const { insumoId, execucoes } = req.body as {
+      insumoId?: unknown;
+      execucoes?: unknown;
+    };
+
+    const vezes = parseDecimal(execucoes ?? "1");
+    if (!vezes || vezes.lessThanOrEqualTo(0)) {
+      return res.status(400).json({ error: "execucoes deve ser maior que zero." });
+    }
+
+    const ctx = await contexto(tenantSlug, parseId(insumoId));
+    if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
+
+    const ficha = await prisma.fichaTecnica.findUnique({
+      where: { insumoId: ctx.insumo.id },
+      include: { itens: true },
+    });
+    if (!ficha || ficha.itens.length === 0) {
+      return res
+        .status(400)
+        .json({ error: "Insumo não tem ficha de produção cadastrada." });
+    }
+
+    const consumos = ficha.itens.map((i) => ({
+      insumoId: i.insumoId,
+      quantidade: i.quantidade.mul(vezes).negated(),
+      tipo: "PRODUCAO_CONSUMO" as const,
+    }));
+
+    const custoUnitario = await custoDaProducao(
+      ctx.tenant.id,
+      ficha.itens,
+      vezes,
+      ficha.rendimento
+    );
+
+    const producao = {
+      insumoId: ctx.insumo.id,
+      quantidade: ficha.rendimento.mul(vezes),
+      tipo: "PRODUCAO_ENTRADA" as const,
+      custoUnitario,
+    };
+
+    await prisma.$transaction((tx) =>
+      aplicarMovimentos(tx, [...consumos, producao], { tenantId: ctx.tenant.id })
+    );
+
+    return res.status(201).json({
+      ok: true,
+      produzido: producao.quantidade.toString(),
+      custoUnitario: custoUnitario.toString(),
+    });
+  } catch (e) {
+    console.error("Erro ao registrar produção interna:", e);
+    return res.status(500).json({ error: "Erro ao registrar produção interna." });
+  }
+};
+
+export const listarMovimentos = async (req: Request, res: Response) => {
+  try {
+    const { tenantSlug } = req.params;
+    const { insumoId, desde, ate } = req.query as {
+      insumoId?: string;
+      desde?: string;
+      ate?: string;
+    };
+
+    const tenant = await tenantPorSlug(tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Tenant não encontrado." });
+
+    const idFiltro = insumoId !== undefined ? parseId(insumoId) : undefined;
+    if (insumoId !== undefined && idFiltro === null) {
+      return res.status(400).json({ error: "insumoId inválido." });
+    }
+
+    const movs = await prisma.stockMovement.findMany({
+      where: {
+        tenantId: tenant.id,
+        ...(idFiltro ? { insumoId: idFiltro } : {}),
+        ...(desde || ate
+          ? {
+              created_at: {
+                ...(desde ? { gte: new Date(desde) } : {}),
+                ...(ate ? { lte: new Date(ate) } : {}),
+              },
+            }
+          : {}),
+      },
+      include: { insumo: { select: { nome: true, unidadeBase: true } } },
+      orderBy: { id: "desc" },
+      take: 500,
+    });
+
+    return res.json(
+      movs.map((m) => ({
+        id: m.id,
+        insumoId: m.insumoId,
+        insumo: m.insumo.nome,
+        unidade: m.insumo.unidadeBase,
+        tipo: m.tipo,
+        quantidade: m.quantidade.toString(),
+        custoUnitario: m.custoUnitario.toString(),
+        saldoApos: m.saldoApos.toString(),
+        orderId: m.orderId,
+        motivo: m.motivo,
+        data: m.created_at,
+      }))
+    );
+  } catch (e) {
+    console.error("Erro ao listar movimentos de estoque:", e);
+    return res.status(500).json({ error: "Erro ao listar movimentos de estoque." });
+  }
+};
