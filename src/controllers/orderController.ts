@@ -5,6 +5,7 @@ import { randomBytes } from "crypto";
 import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
 import { carregarFichas } from "../services/estoque/carregarFichas";
 import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
+import { estornarPedido } from "../services/estoque/estornarPedido";
 
 const prisma = new PrismaClient();
 const GUEST_ORDER_SECRET =
@@ -650,11 +651,34 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     if (status === "delivered") {
       dataToUpdate.dataHora_entrega = new Date();
     }
-    // Atualizar o status do pedido
-    const updatedOrder = await prisma.order.update({
-      where: { id: Number(orderId) },
-      data: dataToUpdate,
-    });
+
+    // A guarda evita o erro de constraint no caso comum do painel
+    // reenviar o mesmo status "cancelled". A defesa real contra a
+    // corrida (dois cancelamentos concorrentes) é a constraint
+    // @@unique([orderId, insumoId, tipo]) em StockMovement.
+    const cancelando =
+      status === "cancelled" && orderExists.status !== "cancelled";
+
+    // Estoque e status do pedido, tudo ou nada. Timeout explícito de
+    // 15s: a trava de linha (SELECT ... FOR UPDATE) que aplicarMovimentos
+    // usa por insumo (Task 5) pode enfileirar cancelamentos concorrentes
+    // no mesmo insumo além do padrão do Prisma para transação interativa
+    // (5s), abortando com P2028.
+    const updatedOrder = await prisma.$transaction(
+      async (tx) => {
+        const atualizado = await tx.order.update({
+          where: { id: Number(orderId) },
+          data: dataToUpdate,
+        });
+
+        if (cancelando) {
+          await estornarPedido(tx, Number(orderId), tenant.id);
+        }
+
+        return atualizado;
+      },
+      { timeout: 15000 }
+    );
 
     console.log("Status do pedido atualizado com sucesso:", updatedOrder);
 
@@ -664,8 +688,6 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     res
       .status(500)
       .json({ error: "Erro ao atualizar o status do pedido", details: error });
-  } finally {
-    await prisma.$disconnect();
   }
 };
 
