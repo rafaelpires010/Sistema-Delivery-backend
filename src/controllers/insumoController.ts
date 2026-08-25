@@ -116,6 +116,10 @@ export const atualizarInsumo = async (req: Request, res: Response) => {
       });
     }
 
+    if (nome !== undefined && !nome.trim()) {
+      return res.status(400).json({ error: "Nome é obrigatório." });
+    }
+
     const tenant = await tenantPorSlug(tenantSlug);
     if (!tenant)
       return res.status(404).json({ error: "Tenant não encontrado." });
