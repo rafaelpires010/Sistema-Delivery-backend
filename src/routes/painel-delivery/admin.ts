@@ -116,6 +116,10 @@ import {
   registrarProducao,
   listarMovimentos,
 } from "../../controllers/movimentoController";
+import {
+  getReconciliacao,
+  getAlertas,
+} from "../../controllers/estoqueSaudeController";
 
 const router = Router();
 
@@ -356,5 +360,9 @@ router.post("/:tenantSlug/estoque/perda", verifyJWT, registrarPerda);
 router.post("/:tenantSlug/estoque/ajuste", verifyJWT, registrarAjuste);
 router.post("/:tenantSlug/estoque/producao", verifyJWT, registrarProducao);
 router.get("/:tenantSlug/estoque/movimentos", verifyJWT, listarMovimentos);
+
+// Rotas de Saúde do Estoque (reconciliação e alertas)
+router.get("/:tenantSlug/estoque/reconciliacao", verifyJWT, getReconciliacao);
+router.get("/:tenantSlug/estoque/alertas", verifyJWT, getAlertas);
 
 export default router;
