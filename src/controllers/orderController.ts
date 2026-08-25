@@ -1,11 +1,31 @@
 import { Request, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { randomBytes } from "crypto";
+import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
+import { carregarFichas } from "../services/estoque/carregarFichas";
+import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
 
 const prisma = new PrismaClient();
 const GUEST_ORDER_SECRET =
   process.env.GUEST_ORDER_TOKEN_SECRET || "default_guest_secret";
+
+const ORDER_INCLUDE = {
+  products: {
+    include: {
+      complements: { include: { product: { include: { category: true } } } },
+      product: { include: { category: true } },
+    },
+  },
+  orderAddress: true,
+  user: true,
+  order_user: {
+    select: { id: true, nome: true, email: true, telefone: true },
+  },
+  formaPagamento: true,
+  cupom: true,
+  statuses: true,
+} satisfies Prisma.OrderInclude;
 
 interface SelectedComplement {
   id: number;
@@ -276,6 +296,21 @@ export const createOrder = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Tenant não encontrado." });
     }
 
+    // Quantidade de carrinho deve ser positiva: `qt` alimenta o consumo de
+    // estoque (Task 3/5) sem sinal próprio — um `qt` negativo ou zero vindo
+    // do corpo do request viraria uma ENTRADA de estoque a partir de uma
+    // venda quando invertido para movimento. Validado antes de qualquer
+    // escrita.
+    if (
+      !Array.isArray(cart) ||
+      cart.length === 0 ||
+      cart.some((item) => !Number.isFinite(item?.qt) || item.qt <= 0)
+    ) {
+      return res.status(400).json({
+        error: "O carrinho deve conter itens com quantidade maior que zero.",
+      });
+    }
+
     let user: { id: number; nome: string; telefone: string } | null = null;
     if (token) {
       try {
@@ -462,105 +497,77 @@ export const createOrder = async (req: Request, res: Response) => {
       };
     }
 
-    const order = await prisma.order.create({
-      data: orderCreateData,
-      include: {
-        products: {
-          include: {
-            complements: {
-              include: {
-                product: {
-                  include: {
-                    category: true,
-                  },
-                },
-              },
-            },
-            product: {
-              include: {
-                category: true,
-              },
-            },
-          },
-        },
-        orderAddress: true,
-        user: true,
-        order_user: {
-          select: {
-            id: true,
-            nome: true,
-            email: true,
-            telefone: true,
-          },
-        },
-        formaPagamento: true,
-        cupom: true,
-        statuses: true,
+    // O guestToken é randomBytes(8) e não depende do retorno do create —
+    // gerado aqui e incluído no próprio create, evitando um segundo write
+    // (order.update) só para gravá-lo.
+    const ehConvidado = !user;
+    const guestToken = ehConvidado ? randomBytes(8).toString("hex") : undefined;
+    const guestTokenExpiry = ehConvidado
+      ? new Date(Date.now() + 24 * 60 * 60 * 1000) // 24 horas
+      : undefined;
+
+    if (ehConvidado) {
+      orderCreateData.guestToken = guestToken;
+      orderCreateData.guestTokenExpiry = guestTokenExpiry;
+    }
+
+    // LEITURAS — fora da transação. `carregarFichas` faz I/O de rede que
+    // não precisa de atomicidade; segurar a transação aberta durante essa
+    // leitura é o que faz uma transação interativa do Prisma estourar
+    // timeout sob carga concorrente.
+    const itensConsumo = consumoDoCarrinho(cart);
+    const fichas = await carregarFichas(
+      tenant.id,
+      itensConsumo.map((i) => i.productId)
+    );
+    const consumo = explodirFicha(itensConsumo, fichas);
+
+    // ESCRITAS — tudo ou nada. Timeout explícito de 15s: com a trava de
+    // linha (SELECT ... FOR UPDATE) que aplicarMovimentos usa por insumo
+    // (Task 5), pedidos concorrentes que tocam o mesmo insumo enfileiram
+    // e podem facilmente ultrapassar o padrão do Prisma para transação
+    // interativa (5s), abortando com P2028.
+    const order = await prisma.$transaction(
+      async (tx) => {
+        const criado = await tx.order.create({
+          data: orderCreateData as Prisma.OrderCreateInput,
+          include: ORDER_INCLUDE,
+        });
+
+        if (cupomToUpdate) {
+          await tx.cupons.update({
+            where: { id: cupomToUpdate.id },
+            data: { usosAtuais: { increment: 1 } },
+          });
+        }
+
+        if (consumo.size > 0) {
+          await aplicarMovimentos(
+            tx,
+            [...consumo].map(([insumoId, quantidade]) => ({
+              insumoId,
+              quantidade: quantidade.negated(), // venda é SAÍDA
+              tipo: "SAIDA_VENDA" as const,
+            })),
+            { tenantId: tenant.id, orderId: criado.id }
+          );
+        }
+
+        return criado;
       },
-    });
+      { timeout: 15000 }
+    );
 
-    let finalOrder = order;
-
-    if (!user) {
-      const token = randomBytes(8).toString("hex");
-      const expiry = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours from now
-
-      finalOrder = await prisma.order.update({
-        where: { id: order.id },
-        data: {
-          guestToken: token,
-          guestTokenExpiry: expiry,
-        },
-        include: {
-          products: {
-            include: {
-              complements: {
-                include: {
-                  product: {
-                    include: {
-                      category: true,
-                    },
-                  },
-                },
-              },
-              product: {
-                include: {
-                  category: true,
-                },
-              },
-            },
-          },
-          orderAddress: true,
-          user: true,
-          order_user: {
-            select: {
-              id: true,
-              nome: true,
-              email: true,
-              telefone: true,
-            },
-          },
-          formaPagamento: true,
-          cupom: true,
-          statuses: true,
-        },
-      });
-    }
-
-    if (cupomToUpdate) {
-      await prisma.cupons.update({
-        where: { id: cupomToUpdate.id },
-        data: { usosAtuais: { increment: 1 } },
-      });
-    }
-
+    // Socket depois do commit: emitir dentro da transação faria um
+    // rollback deixar um pedido fantasma na tela da cozinha — o impresso
+    // sairia, mas o pedido nunca teria existido no banco.
     const io = req.app.get("socketio");
     if (io) {
       const roomName = `tenant-${tenant.id}`;
       // Padroniza o campo user para sempre trazer os dados do cliente
       const { order_user, ...orderToSend } = {
-        ...finalOrder,
-        user: finalOrder.user || finalOrder.order_user || null,
+        ...order,
+        user: order.user || order.order_user || null,
       };
       console.log("📡 Emitindo evento new_order para sala:", roomName);
       console.log(
@@ -583,12 +590,10 @@ export const createOrder = async (req: Request, res: Response) => {
     }
 
     if (!user) {
-      return res
-        .status(201)
-        .json({ ...finalOrder, guestToken: finalOrder.guestToken });
+      return res.status(201).json({ ...order, guestToken: order.guestToken });
     }
 
-    return res.status(201).json(finalOrder);
+    return res.status(201).json(order);
   } catch (error) {
     console.error("Erro ao criar pedido:", error);
     return res
