@@ -99,6 +99,11 @@ import {
   unlinkComplementFromGroup,
   getLinkedProducts,
 } from "../../controllers/complementController";
+import {
+  listarInsumos,
+  criarInsumo,
+  atualizarInsumo,
+} from "../../controllers/insumoController";
 
 const router = Router();
 
@@ -318,5 +323,10 @@ router.put(
   verifyJWT,
   toggleFormaPagamentoStatus
 );
+
+// Rotas Insumos (estoque)
+router.get("/:tenantSlug/insumos", verifyJWT, listarInsumos);
+router.post("/:tenantSlug/insumos", verifyJWT, criarInsumo);
+router.put("/:tenantSlug/insumos/:id", verifyJWT, atualizarInsumo);
 
 export default router;
