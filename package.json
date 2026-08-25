@@ -7,7 +7,9 @@
     "dev": "nodemon src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "vercel-build": "npx prisma migrate deploy && npx prisma generate"
+    "vercel-build": "npx prisma migrate deploy && npx prisma generate",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "engines": {
     "node": "18.x"
@@ -28,7 +30,8 @@
     "nodemon": "^3.1.4",
     "prisma": "^5.17.0",
     "ts-node": "^10.9.2",
-    "typescript": "^5.5.4"
+    "typescript": "^5.5.4",
+    "vitest": "^2.1.9"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.686.0",
