@@ -104,6 +104,11 @@ import {
   criarInsumo,
   atualizarInsumo,
 } from "../../controllers/insumoController";
+import {
+  obterFicha,
+  salvarFicha,
+  salvarFichaDeInsumo,
+} from "../../controllers/fichaTecnicaController";
 
 const router = Router();
 
@@ -328,5 +333,14 @@ router.put(
 router.get("/:tenantSlug/insumos", verifyJWT, listarInsumos);
 router.post("/:tenantSlug/insumos", verifyJWT, criarInsumo);
 router.put("/:tenantSlug/insumos/:id", verifyJWT, atualizarInsumo);
+
+// Rotas Ficha Técnica (estoque)
+router.get("/:tenantSlug/products/:productId/ficha", verifyJWT, obterFicha);
+router.put("/:tenantSlug/products/:productId/ficha", verifyJWT, salvarFicha);
+router.put(
+  "/:tenantSlug/insumos/:insumoId/ficha",
+  verifyJWT,
+  salvarFichaDeInsumo
+);
 
 export default router;
