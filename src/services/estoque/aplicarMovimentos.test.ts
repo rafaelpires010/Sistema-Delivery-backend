@@ -38,6 +38,21 @@ describe("aplicarMovimentos", () => {
     expect(movs[0].saldoApos.toString()).toBe("1000");
   });
 
+  it("entrada sem custoUnitario é rejeitada (não valoriza estoque a zero silenciosamente)", async () => {
+    const { tenantId, queijoId } = await cenario();
+
+    await expect(
+      prismaTest.$transaction((tx) =>
+        aplicarMovimentos(tx,
+          [{ insumoId: queijoId, quantidade: D(1000), tipo: "ENTRADA_COMPRA" }],
+          { tenantId }))
+    ).rejects.toThrow(/exige custoUnitario/);
+
+    // Nem o Stock nem o razão devem ter sido criados: rejeição total, não parcial.
+    expect(await prismaTest.stock.count()).toBe(0);
+    expect(await prismaTest.stockMovement.count()).toBe(0);
+  });
+
   it("saída leva o saldo a NEGATIVO sem lançar erro", async () => {
     const { tenantId, queijoId } = await cenario();
 
@@ -83,7 +98,7 @@ describe("aplicarMovimentos", () => {
     expect(await prismaTest.stock.count()).toBe(0);
   });
 
-  it("recusa o segundo estorno do mesmo pedido (constraint única)", async () => {
+  it("recusa o segundo estorno do mesmo pedido (constraint única P2002) e não altera o saldo pela metade", async () => {
     const { tenantId, queijoId } = await cenario();
     const order = await criarPedidoMinimo(tenantId);
 
@@ -94,9 +109,28 @@ describe("aplicarMovimentos", () => {
           { tenantId, orderId: order.id }));
 
     await estornar();
-    await expect(estornar()).rejects.toThrow(); // viola @@unique([orderId, insumoId, tipo])
+
+    const saldoPosPrimeiro = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
+    expect(saldoPosPrimeiro!.quantidade.toString()).toBe("400");
+
+    // Asserção específica: precisa ser a violação da constraint única
+    // (orderId, insumoId, tipo), não qualquer erro — um .rejects.toThrow()
+    // sem argumento passaria até com um timeout de transação.
+    let erro: unknown;
+    try {
+      await estornar();
+    } catch (e) {
+      erro = e;
+    }
+    expect(erro).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    expect((erro as Prisma.PrismaClientKnownRequestError).code).toBe("P2002");
 
     expect(await prismaTest.stockMovement.count()).toBe(1);
+
+    // O segundo estorno não passou pela metade: o saldo continua exatamente
+    // no valor deixado pelo primeiro, não em 800 nem em outro intermediário.
+    const saldoFinal = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
+    expect(saldoFinal!.quantidade.toString()).toBe("400");
   });
 
   it("escreve em ordem crescente de insumoId", async () => {
