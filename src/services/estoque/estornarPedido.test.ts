@@ -40,9 +40,18 @@ describe("estornarPedido", () => {
     const { tenantId, queijoId, orderId } = await pedidoComBaixa();
 
     await prismaTest.$transaction((tx) => estornarPedido(tx, orderId, tenantId));
-    await expect(
-      prismaTest.$transaction((tx) => estornarPedido(tx, orderId, tenantId))
-    ).rejects.toThrow();
+
+    // Asserção específica: precisa ser a violação da constraint única
+    // (orderId, insumoId, tipo), não qualquer erro — um .rejects.toThrow()
+    // sem argumento passaria até com um timeout de transação.
+    let erro: unknown;
+    try {
+      await prismaTest.$transaction((tx) => estornarPedido(tx, orderId, tenantId));
+    } catch (e) {
+      erro = e;
+    }
+    expect(erro).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    expect((erro as Prisma.PrismaClientKnownRequestError).code).toBe("P2002");
 
     const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
     expect(saldo!.quantidade.toString()).toBe("1000"); // não 1400 (dobrado)
