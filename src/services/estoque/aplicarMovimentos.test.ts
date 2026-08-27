@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { Prisma } from "@prisma/client";
 import { prismaTest, limparEstoque } from "../../test/db";
-import { aplicarMovimentos } from "./aplicarMovimentos";
+import { aplicarMovimentos, travarLotesDoInsumo } from "./aplicarMovimentos";
 
 const D = (n: string | number) => new Prisma.Decimal(n);
 
@@ -256,4 +256,222 @@ describe("aplicarMovimentos com lotes", () => {
     `);
     expect(soma[0].total).toBe("-200.000000");
   });
+
+  it("virtual legado com custo != 0: fatia coberta pelo FEFO pondera com o custo dele, sobra a 0 (nao 0 liso)", async () => {
+    const { tenantId, queijoId } = await cenario();
+
+    // real: 100g @ 0.10, COM validade -> sai primeiro no FEFO (empate por id
+    // sozinho colocaria o virtual, criado por travarLotesDoInsumo antes
+    // deste lote real, na frente).
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(100), tipo: "ENTRADA_COMPRA",
+        custoUnitario: D("0.10"), validade: new Date("2026-12-01"),
+      }], { tenantId }));
+
+    // ajuste positivo ativa o virtual com 50g (custo do ajuste nao grava em
+    // StockLote.custoUnitario - so no razao - entao o campo continua 0 aqui).
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(50), tipo: "AJUSTE_INVENTARIO", custoUnitario: D(0),
+      }], { tenantId, motivo: "contagem" }));
+
+    // Simula um lote virtual LEGADO de migracao (migracaoLote.ts fase 2),
+    // que pode preservar um custoUnitario historico != 0 no proprio
+    // StockLote - algo que o codigo normal, pos-rewrite, nunca produz por
+    // si so (aplicarEmLote so escreve quantidade, nunca custoUnitario, no
+    // lote). Escreve isso direto para reproduzir o cenario do achado Minor.
+    const virtual = await prismaTest.stockLote.findFirstOrThrow({
+      where: { insumoId: queijoId, semOrigem: true },
+    });
+    await prismaTest.stockLote.update({
+      where: { id: virtual.id },
+      data: { custoUnitario: D("0.30") },
+    });
+
+    // consome 200: esgota o real (100, ao custo dele) e o virtual (50, ao
+    // custo legado 0.30) - e ainda faltam 50, que vao ao proprio virtual
+    // SEM cobertura, a custo 0. As duas fatias do virtual (50 cobertos +
+    // 50 descobertos) colapsam numa unica linha de StockMovement (mesmo
+    // loteId): o teste é que o custo dessa linha seja a MEDIA das duas
+    // fatias (0.15), nao 0 liso sobrescrevendo o custo real da fatia
+    // coberta.
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(-200), tipo: "SAIDA_VENDA",
+      }], { tenantId }));
+
+    const saidaVirtual = await prismaTest.stockMovement.findFirstOrThrow({
+      where: { insumoId: queijoId, tipo: "SAIDA_VENDA", loteId: virtual.id },
+    });
+    // -50 (FEFO, ao custo legado) + -50 (sobra sem cobertura, a custo 0)
+    expect(saidaVirtual.quantidade.toString()).toBe("-100");
+    // media ponderada: (50*0.30 + 50*0) / 100 = 0.15 - NAO "0" (o bug do
+    // achado Minor, que descartava o custo legado da fatia coberta)
+    expect(saidaVirtual.custoUnitario.toFixed(2)).toBe("0.15");
+  });
+});
+
+/**
+ * Regressão dos Críticos 1 e 2 (revisão de branch): reproduz, de forma
+ * DETERMINÍSTICA, a ordem de trava PRÉ-FIX que deadlockava contra uma
+ * venda real. Determinismo vem de um rendezvous em JS puro — cada lado
+ * sinaliza (resolve uma Promise) assim que o `await` da sua PRIMEIRA
+ * trava retorna (ou seja, só depois que o Postgres já concedeu aquela
+ * trava de verdade) e só then avança para pedir o recurso que o outro
+ * lado está segurando. Isso NÃO é uma corrida por sorte de agendamento:
+ * as duas transações ficam garantidamente esperando uma pela outra antes
+ * do Postgres rodar o detector de deadlock.
+ *
+ * Os dois testes abaixo reconstroem, em SQL cru, a query exata que
+ * `registrarAjuste`/`custoDaProducao` usavam ANTES do fix (documentada no
+ * relatório da revisão e nas docstrings deste módulo) — não chamam os
+ * controllers, porque a versão pré-fix não existe mais no código para
+ * chamar. Rodei os dois contra o Postgres real: ambos reproduzem 40P01
+ * ("deadlock detected") de forma 100% determinística nesta máquina, o que
+ * confirma que teriam pego os dois Críticos antes do fix. Servem como
+ * canário permanente do CONTRATO de aplicarMovimentos.ts: se algum código
+ * voltar a travar "Stock" antes dos lotes, ou a travar só
+ * `quantidade > 0` pulando o virtual, estes testes voltam a deadlockar.
+ *
+ * A prova de que o FIX resolve isso (não só que o bug existia) está em
+ * movimentoController.test.ts, describe "concorrência real (regressão dos
+ * Críticos 1 e 2)": chama os controllers de verdade, concorrentes com uma
+ * venda de verdade, sem rendezvous forçado (não há mais ordem adversarial
+ * possível pós-fix - ver comentário lá).
+ */
+describe("regressão: ordem de trava pré-fix deadlockava contra uma venda (Críticos 1 e 2)", () => {
+  beforeEach(async () => { await limparEstoque(); });
+
+  async function cenario() {
+    const tenant = await prismaTest.tenant.upsert({
+      where: { slug: "test-estoque-deadlock" }, update: {},
+      create: { slug: "test-estoque-deadlock", nome: "T", main_color: "#000", OnClose: false },
+    });
+    const queijo = await prismaTest.insumo.create({
+      data: { tenantId: tenant.id, nome: "Queijo", unidadeBase: "g" },
+    });
+    return { tenantId: tenant.id, queijoId: queijo.id };
+  }
+
+  function esperaUmaRejeicaoComDeadlock(results: PromiseSettledResult<unknown>[]) {
+    const rejeitadas = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    const cumpridas = results.filter((r) => r.status === "fulfilled");
+    // Se as duas transações completassem sem se cruzar (rendezvous não
+    // travando de verdade), as duas seriam "fulfilled" e este assert
+    // pegaria isso - a prova de que elas REALMENTE se cruzaram está no
+    // código de erro abaixo, não só na contagem.
+    expect(rejeitadas).toHaveLength(1);
+    expect(cumpridas).toHaveLength(1);
+    const erro = rejeitadas[0].reason as { code?: string; meta?: { code?: string } };
+    expect(erro.code).toBe("P2010"); // Prisma: erro cru do Postgres numa $queryRaw
+    expect(erro.meta?.code).toBe("40P01"); // Postgres: "deadlock_detected"
+  }
+
+  it("CRÍTICO 1 (canário): Stock-antes-dos-lotes deadlocka contra aplicarMovimentos", async () => {
+    const { tenantId, queijoId } = await cenario();
+    await prismaTest.stockLote.create({
+      data: {
+        tenantId, insumoId: queijoId, quantidadeInicial: D(1000),
+        quantidade: D(1000), custoUnitario: D("0.05"), semOrigem: false,
+      },
+    });
+    await prismaTest.stock.create({ data: { tenantId, insumoId: queijoId, quantidade: D(1000) } });
+
+    let ajusteSeguraStock: () => void;
+    const ajusteSeguraStockP = new Promise<void>((r) => { ajusteSeguraStock = r; });
+    let vendaSeguraLotes: () => void;
+    const vendaSeguraLotesP = new Promise<void>((r) => { vendaSeguraLotes = r; });
+
+    // T1: reproduz literalmente a ordem PRÉ-FIX de registrarAjuste -
+    // "Stock" primeiro, "StockLote" depois.
+    const ajusteAntigo = prismaTest.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT quantidade FROM "Stock" WHERE "insumoId" = ${queijoId} FOR UPDATE
+      `;
+      ajusteSeguraStock();
+      await vendaSeguraLotesP;
+      await tx.$queryRaw`
+        SELECT id FROM "StockLote"
+        WHERE "insumoId" = ${queijoId} AND quantidade > 0
+        FOR UPDATE
+      `;
+    }, { timeout: 15000 });
+
+    // T2: uma venda de verdade, via aplicarMovimentos (já correto antes e
+    // depois do fix - o bug era só do lado do ajuste).
+    const venda = prismaTest.$transaction(async (tx) => {
+      await travarLotesDoInsumo(tx, queijoId, tenantId);
+      vendaSeguraLotes();
+      await ajusteSeguraStockP;
+      await aplicarMovimentos(
+        tx, [{ insumoId: queijoId, quantidade: D(-100), tipo: "SAIDA_VENDA" }], { tenantId }
+      );
+    }, { timeout: 15000 });
+
+    const results = await Promise.allSettled([ajusteAntigo, venda]);
+    esperaUmaRejeicaoComDeadlock(results);
+  }, 20000);
+
+  it("CRÍTICO 2 (canário): travar só quantidade>0 (pula o virtual) deadlocka contra aplicarMovimentos", async () => {
+    const { tenantId, queijoId } = await cenario();
+    await prismaTest.stockLote.create({
+      data: {
+        tenantId, insumoId: queijoId, quantidadeInicial: D(1000),
+        quantidade: D(1000), custoUnitario: D("0.05"), semOrigem: false,
+      },
+    });
+    await prismaTest.stock.create({ data: { tenantId, insumoId: queijoId, quantidade: D(1000) } });
+
+    let producaoSeguraLoteReal: () => void;
+    const producaoSeguraLoteRealP = new Promise<void>((r) => { producaoSeguraLoteReal = r; });
+    let vendaSeguraVirtual: () => void;
+    const vendaSeguraVirtualP = new Promise<void>((r) => { vendaSeguraVirtual = r; });
+
+    // T1: reproduz literalmente a ordem PRÉ-FIX de custoDaProducao - só o
+    // lote de quantidade > 0, o virtual (quantidade 0) nunca é tocado por
+    // esta query.
+    const producaoAntiga = prismaTest.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT quantidade, "custoUnitario" FROM "StockLote"
+        WHERE "insumoId" = ${queijoId} AND quantidade > 0
+        FOR UPDATE
+      `;
+      producaoSeguraLoteReal();
+      await vendaSeguraVirtualP;
+      // registrarProducao, na sequência, chama aplicarMovimentos - cujo
+      // primeiro ato neste insumo é travar o virtual.
+      await travarLotesDoInsumo(tx, queijoId, tenantId);
+    }, { timeout: 15000 });
+
+    // T2: uma venda de verdade. Reproduz aqui só o PRIMEIRO passo dela
+    // (garantirLoteVirtual, verbatim) para poder inserir o rendezvous
+    // entre travar o virtual e travar os lotes reais - travarLotesDoInsumo
+    // não expõe esse ponto intermediário como seam de teste. O restante
+    // (consumo FEFO) chama aplicarMovimentos de verdade.
+    const venda = prismaTest.$transaction(async (tx) => {
+      await tx.$executeRaw`
+        INSERT INTO "StockLote" ("tenantId","insumoId","quantidadeInicial",
+                                 quantidade,"custoUnitario",validade,"semOrigem",
+                                 created_at, updated_at)
+        VALUES (${tenantId}, ${queijoId}, 0, 0, 0, NULL, true, NOW(), NOW())
+        ON CONFLICT ("insumoId") WHERE "semOrigem" = true DO NOTHING
+      `;
+      await tx.$queryRaw`
+        SELECT id FROM "StockLote"
+        WHERE "insumoId" = ${queijoId} AND "semOrigem" = true
+        FOR UPDATE
+      `;
+      vendaSeguraVirtual();
+      await producaoSeguraLoteRealP;
+      await aplicarMovimentos(
+        tx, [{ insumoId: queijoId, quantidade: D(-100), tipo: "SAIDA_VENDA" }], { tenantId }
+      );
+    }, { timeout: 15000 });
+
+    const results = await Promise.allSettled([producaoAntiga, venda]);
+    esperaUmaRejeicaoComDeadlock(results);
+  }, 20000);
 });

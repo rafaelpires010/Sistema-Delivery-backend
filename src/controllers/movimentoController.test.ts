@@ -508,6 +508,40 @@ describe("movimentoController (integração)", () => {
       expect(virtual.quantidade.toString()).toBe("500");
       expect(virtual.validade).toBeNull();
     });
+
+    it("Important: custo do ajuste positivo ignora o lote virtual (nao pondera com custo sem procedencia)", async () => {
+      const t = await montarTenant("test-mov-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+      await darSaldo(t.id, queijo.id, D(1000), D("0.10"));
+
+      // Ajuste positivo anterior ativa o lote virtual com 1000g a custo 0
+      // (sem procedencia - nao e uma compra real, so uma contagem a mais).
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(tx, [{
+          insumoId: queijo.id, quantidade: D(1000), tipo: "AJUSTE_INVENTARIO", custoUnitario: D(0),
+        }], { tenantId: t.id, motivo: "contagem anterior" }));
+
+      // saldo agora: 1000 (real, 0.10) + 1000 (virtual, 0) = 2000. Nova
+      // contagem 2500 => diferenca +500, positiva, precisa de custoUnitario.
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: queijo.id, quantidadeContada: "2500", motivo: "segunda contagem" },
+      };
+      const res = mockRes();
+      await registrarAjuste(req, res);
+
+      expect(res.statusCode).toBe(201);
+      expect(res.body.diferenca).toBe("500");
+
+      const mov = await prismaTest.stockMovement.findFirst({
+        where: { insumoId: queijo.id, tipo: "AJUSTE_INVENTARIO" },
+        orderBy: { id: "desc" },
+      });
+      // custo = media do lote REAL sozinho (0.10). Pre-fix, o virtual
+      // (1000g @ 0) entrava na media junto e derrubava para
+      // (1000*0.10 + 1000*0) / 2000 = 0.05 - metade do valor correto.
+      expect(mov!.custoUnitario.toFixed(2)).toBe("0.10");
+    });
   });
 
   describe("registrarProducao", () => {
@@ -706,6 +740,160 @@ describe("movimentoController (integração)", () => {
       const saldoPao = await prismaTest.stock.findUnique({ where: { insumoId: paoPronto.id } });
       expect(saldoPao).toBeNull();
     });
+
+    it("Important: custo da producao ignora o lote virtual do insumo consumido", async () => {
+      const t = await montarTenant("test-mov-t1");
+      const farinha = await montarInsumo(t.id, "Farinha");
+      const paoPronto = await montarInsumo(t.id, "Pão pronto");
+      await darSaldo(t.id, farinha.id, D(1000), D("0.10"));
+
+      // Ajuste positivo anterior ativa o lote virtual da farinha com
+      // 1000g a custo 0 (sem procedencia).
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(tx, [{
+          insumoId: farinha.id, quantidade: D(1000), tipo: "AJUSTE_INVENTARIO", custoUnitario: D(0),
+        }], { tenantId: t.id, motivo: "contagem" }));
+
+      await prismaTest.fichaTecnica.create({
+        data: {
+          tenantId: t.id, insumoId: paoPronto.id, rendimento: D(1),
+          itens: { create: [{ insumoId: farinha.id, quantidade: D(1000) }] },
+        },
+      });
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: paoPronto.id, execucoes: "1" },
+      };
+      const res = mockRes();
+      await registrarProducao(req, res);
+
+      expect(res.statusCode).toBe(201);
+      // custo = (1000 * 0.10) / 1 = 100. Pre-fix, a media incluia o
+      // virtual (1000 @ 0): (1000*0.10 + 1000*0) / 2000 = 0.05 -> custo
+      // gravado no lote produzido seria 50, metade do correto - e esse
+      // erro fica gravado pra sempre, o razao é append-only.
+      expect(res.body.custoUnitario).toBe("100");
+
+      const lotePao = await prismaTest.stockLote.findFirstOrThrow({
+        where: { insumoId: paoPronto.id, semOrigem: false },
+      });
+      expect(lotePao.custoUnitario.toString()).toBe("100");
+    });
+  });
+
+  /**
+   * Regressão dos Críticos 1 e 2: chama os CONTROLLERS de verdade
+   * (`registrarAjuste`, `registrarProducao`) concorrentes com uma venda de
+   * verdade (`aplicarMovimentos`, o mesmo caminho que orderController.ts
+   * usa), disparados via Promise.all - nunca um `await` sequencial entre
+   * os dois, então as duas transações realmente correm ao mesmo tempo.
+   *
+   * SEM rendezvous forçado aqui, diferente dos testes-canário em
+   * aplicarMovimentos.test.ts, e por um motivo estrutural: pós-fix, os
+   * dois lados (ajuste/produção via travarLotesDoInsumo, e a venda via
+   * aplicarMovimentos) pedem o MESMO primeiro recurso na MESMA ordem — o
+   * lote virtual do insumo, depois todos os lotes reais em ordem de id.
+   * Isso é uma ordem total de aquisição de trava entre os dois lados: não
+   * existe interleaving possível (não importa quem chegue primeiro) que
+   * feche um ciclo, então não há adversário para forçar via rendezvous -
+   * só serialização, nunca deadlock. Um rendezvous faria as duas
+   * transações eternamente esperando a sinalização uma da outra sem
+   * nenhuma travar de verdade primeiro (o segundo lado bloqueia DENTRO da
+   * chamada, antes de sinalizar nada) - travaria o teste, não o Postgres.
+   * Ver a docstring de travarLotesDoInsumo/aplicarMovimentos.ts para a
+   * garantia formal.
+   *
+   * Essa garantia estrutural é o que torna estes testes um bom sinal
+   * mesmo sem rendezvous - mas a prova DETERMINÍSTICA de que a versão
+   * pré-fix realmente deadlockava está nos testes-canário de
+   * aplicarMovimentos.test.ts (describe "regressão: ordem de trava
+   * pré-fix..."), que reproduzem a query exata de antes do fix com um
+   * rendezvous em JS e batem em 40P01 de forma 100% repetível.
+   */
+  describe("concorrência real: ajuste/produção vs. venda no mesmo insumo (regressão dos Críticos 1 e 2)", () => {
+    it("ajuste concorrente com uma venda no mesmo insumo nao deadlocka", async () => {
+      const t = await montarTenant("test-mov-concorrencia");
+      const queijo = await montarInsumo(t.id, "Queijo");
+      await darSaldo(t.id, queijo.id, D(1000), D("0.05"));
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: queijo.id, quantidadeContada: "1200", motivo: "contagem concorrente" },
+      };
+      const res = mockRes();
+
+      const ajuste = registrarAjuste(req, res);
+      const venda = prismaTest.$transaction(
+        (tx) => aplicarMovimentos(
+          tx, [{ insumoId: queijo.id, quantidade: D(-100), tipo: "SAIDA_VENDA" }], { tenantId: t.id }
+        ),
+        { timeout: 15000 }
+      );
+
+      await expect(Promise.all([ajuste, venda])).resolves.toBeDefined();
+      expect(res.statusCode).toBe(201);
+
+      // Qual das duas transações comita primeiro é não-determinístico (é
+      // exatamente o que este teste quer: concorrência de verdade, sem
+      // rendezvous). E, ao contrário de dois deltas fixos, ajuste NÃO é
+      // comutativo com uma venda concorrente: ele lê o saldo vigente e
+      // grava a DIFERENÇA até a contagem alvo (1200) - se a venda
+      // commitar primeiro (saldo 900), a diferença sobe para 300 e o
+      // resultado final é 1200; se o ajuste vencer a corrida primeiro
+      // (saldo 1000), a diferença fica 200 e o resultado final é 1100.
+      // As duas são corretas para a ordem que de fato aconteceu; o que
+      // importa aqui é que NENHUMA delas seja um deadlock, e que a
+      // contagem final sempre bata com uma dessas duas ordens válidas -
+      // nunca outro número (o que indicaria lost-update).
+      const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijo.id } });
+      expect(["1100", "1200"]).toContain(saldo!.quantidade.toString());
+
+      // Invariante de razão (independente de quem venceu a corrida): o
+      // agregado bate com o saldo inicial (dado direto por darSaldo, fora
+      // do razão) mais a soma de tudo que o razão registrou.
+      const soma = await prismaTest.$queryRawUnsafe<{ total: string }[]>(`
+        SELECT COALESCE(SUM(quantidade),0)::text AS total
+        FROM "StockMovement" WHERE "insumoId" = ${queijo.id}
+      `);
+      expect(D(1000).add(new Prisma.Decimal(soma[0].total)).toString()).toBe(
+        saldo!.quantidade.toString()
+      );
+    }, 20000);
+
+    it("produção concorrente com uma venda no mesmo insumo consumido nao deadlocka", async () => {
+      const t = await montarTenant("test-mov-concorrencia2");
+      const farinha = await montarInsumo(t.id, "Farinha");
+      const paoPronto = await montarInsumo(t.id, "Pão pronto");
+      await darSaldo(t.id, farinha.id, D(10000), D("0.01"));
+      await prismaTest.fichaTecnica.create({
+        data: {
+          tenantId: t.id, insumoId: paoPronto.id, rendimento: D(10),
+          itens: { create: [{ insumoId: farinha.id, quantidade: D(1000) }] },
+        },
+      });
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: paoPronto.id, execucoes: "1" },
+      };
+      const res = mockRes();
+
+      const producao = registrarProducao(req, res);
+      const venda = prismaTest.$transaction(
+        (tx) => aplicarMovimentos(
+          tx, [{ insumoId: farinha.id, quantidade: D(-500), tipo: "SAIDA_VENDA" }], { tenantId: t.id }
+        ),
+        { timeout: 15000 }
+      );
+
+      await expect(Promise.all([producao, venda])).resolves.toBeDefined();
+      expect(res.statusCode).toBe(201);
+
+      const saldoFarinha = await prismaTest.stock.findUnique({ where: { insumoId: farinha.id } });
+      // 10000 - 1000 (producao) - 500 (venda) = 8500
+      expect(saldoFarinha!.quantidade.toString()).toBe("8500");
+    }, 20000);
   });
 
   describe("listarMovimentos", () => {
