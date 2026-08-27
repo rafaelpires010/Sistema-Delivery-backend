@@ -1,5 +1,38 @@
 import { describe, it, expect } from "vitest";
+import { Prisma } from "@prisma/client";
 import { prismaTest } from "../../test/db";
+
+/**
+ * Cria a própria linha para o teste de imutabilidade, sem depender de
+ * movimentos deixados por outros arquivos de teste (que podem já ter sido
+ * truncados). Não usa limparEstoque(): este arquivo não pode truncar nada,
+ * porque os outros testes daqui verificam o estado que a migração deixou.
+ */
+async function criarMovimentoProprio() {
+  const tenant = await prismaTest.tenant.upsert({
+    where: { slug: "test-migracao-lote" },
+    update: {},
+    create: {
+      slug: "test-migracao-lote",
+      nome: "Test Migracao Lote",
+      main_color: "#000000",
+      OnClose: false,
+    },
+  });
+  const insumo = await prismaTest.insumo.create({
+    data: { tenantId: tenant.id, nome: `Insumo Migracao ${Date.now()}`, unidadeBase: "g" },
+  });
+  return prismaTest.stockMovement.create({
+    data: {
+      tenantId: tenant.id,
+      insumoId: insumo.id,
+      tipo: "ENTRADA_COMPRA",
+      quantidade: new Prisma.Decimal(100),
+      custoUnitario: new Prisma.Decimal("0.05"),
+      saldoApos: new Prisma.Decimal(100),
+    },
+  });
+}
 
 /**
  * Não recria a migração; verifica o estado que ela deixou no banco de teste
@@ -22,15 +55,28 @@ describe("migração para lote", () => {
   });
 
   it("o razao permanece imutavel: UPDATE de loteId e recusado pelo trigger", async () => {
-    const mov = await prismaTest.stockMovement.findFirst({ orderBy: { id: "asc" } });
-    if (!mov) return; // banco de teste sem movimentos: nada a provar aqui
+    const mov = await criarMovimentoProprio();
 
-    // A migracao NAO pode ter feito backfill de loteId, porque isto e proibido:
+    // loteId ja nasce nulo (a migracao nao pode ter feito backfill, porque
+    // isto e proibido) — o trigger append-only tem que recusar o UPDATE
+    // mesmo assim, incondicionalmente, mesmo escrevendo o mesmo valor NULL.
     await expect(
       prismaTest.$executeRawUnsafe(
         `UPDATE "StockMovement" SET "loteId" = NULL WHERE id = ${mov.id}`
       )
     ).rejects.toThrow(/append-only/i);
+  });
+
+  it("nenhum lote com saldo negativo ficou marcado como lote real", async () => {
+    // Saldo negativo pre-existente e deficit sem cobertura: tem que virar
+    // (ou já nascer) lote "sem origem", nunca um lote real com custo 0.
+    const negativosReais = await prismaTest.$queryRawUnsafe<
+      { id: number; insumoId: number; quantidade: string }[]
+    >(`
+      SELECT id, "insumoId", quantidade::text FROM "StockLote"
+      WHERE quantidade < 0 AND "semOrigem" = false
+    `);
+    expect(negativosReais).toEqual([]);
   });
 
   it("Stock nao tem mais custoMedio", async () => {
