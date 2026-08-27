@@ -24,21 +24,21 @@ export const listarInsumos = async (req: Request, res: Response) => {
     if (!tenant)
       return res.status(404).json({ error: "Tenant não encontrado." });
 
-    // Derive custoMedio from positive-quantity lotes, excluding virtual lotes.
-    // Only lotes with quantidade > 0 participate in the weighted average,
-    // and the virtual lote (semOrigem: true) is excluded regardless of sign.
-    // If no lote qualifies, custoMedio is "0".
+    // Deriva custoMedio de lotes com quantidade positiva, excluindo lotes virtuais.
+    // Apenas lotes com quantidade > 0 participam da média ponderada,
+    // e o lote virtual (semOrigem: true) é excluído independentemente do sinal.
+    // Se nenhum lote se qualificar, custoMedio é "0".
     const insumos = await prisma.$queryRaw<
       Array<{
         id: number;
         nome: string;
         unidadeBase: string;
         ativo: boolean;
-        estoqueMinimo: string;
+        estoqueMinimo: Prisma.Decimal;
         tipo: string;
         codigo: string | null;
-        quantidade: string;
-        custoMedio: string;
+        quantidade: Prisma.Decimal;
+        custoMedio: Prisma.Decimal;
       }>
     >`
       SELECT
@@ -46,13 +46,13 @@ export const listarInsumos = async (req: Request, res: Response) => {
         i.nome,
         i."unidadeBase",
         i.ativo,
-        i."estoqueMinimo"::text AS "estoqueMinimo",
+        i."estoqueMinimo",
         i.tipo,
         i.codigo,
-        COALESCE(s.quantidade, 0)::text AS quantidade,
+        COALESCE(s.quantidade, 0) AS quantidade,
         CASE WHEN COALESCE(SUM(l.quantidade), 0) > 0
-             THEN (SUM(l.quantidade * l."custoUnitario") / SUM(l.quantidade))::text
-             ELSE '0' END AS "custoMedio"
+             THEN (SUM(l.quantidade * l."custoUnitario") / SUM(l.quantidade))::numeric(18,6)
+             ELSE 0 END AS "custoMedio"
       FROM "Insumo" i
       LEFT JOIN "Stock" s ON s."insumoId" = i.id
       LEFT JOIN "StockLote" l ON l."insumoId" = i.id AND l.quantidade > 0 AND l."semOrigem" = false
@@ -61,7 +61,19 @@ export const listarInsumos = async (req: Request, res: Response) => {
       ORDER BY i.nome ASC
     `;
 
-    return res.json(insumos);
+    return res.json(
+      insumos.map((i) => ({
+        id: i.id,
+        nome: i.nome,
+        unidadeBase: i.unidadeBase,
+        ativo: i.ativo,
+        estoqueMinimo: i.estoqueMinimo.toString(),
+        tipo: i.tipo,
+        codigo: i.codigo,
+        quantidade: i.quantidade.toString(),
+        custoMedio: i.custoMedio.toString(),
+      }))
+    );
   } catch (e) {
     console.error("Erro ao listar insumos:", e);
     return res.status(500).json({ error: "Erro ao listar insumos." });

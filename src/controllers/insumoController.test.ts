@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { Prisma } from "@prisma/client";
 import { prismaTest, limparEstoque } from "../test/db";
-import { UNIDADES_VALIDAS, validarUnidade, atualizarInsumo } from "./insumoController";
+import { UNIDADES_VALIDAS, validarUnidade, atualizarInsumo, listarInsumos } from "./insumoController";
 
 function mockRes() {
   const res: any = {};
@@ -69,5 +70,105 @@ describe("insumo no banco", () => {
 
     const naoAlterado = await prismaTest.insumo.findUnique({ where: { id: insumo.id } });
     expect(naoAlterado?.nome).toBe("Queijo");
+  });
+
+  describe("listarInsumos — custoMedio derivado de lotes", () => {
+    it("calcula custoMedio como média ponderada de lotes positivos, normalizando a string", async () => {
+      const t = await prismaTest.tenant.upsert({
+        where: { slug: "test-estoque" },
+        update: {},
+        create: { slug: "test-estoque", nome: "T", main_color: "#000", OnClose: false },
+      });
+      const insumo = await prismaTest.insumo.create({
+        data: { tenantId: t.id, nome: "Açúcar", unidadeBase: "g" },
+      });
+
+      // Criar stock com saldo
+      await prismaTest.stock.create({
+        data: {
+          tenantId: t.id,
+          insumoId: insumo.id,
+          quantidade: new Prisma.Decimal("1500"),
+        },
+      });
+
+      // Dois lotes que produzem uma divisão não-terminante:
+      // (1000*0.05 + 500*0.07) / 1500 = 85 / 1500 = 0.0566666...
+      // Arredondado a numeric(18,6): 0.056667
+      await prismaTest.stockLote.create({
+        data: {
+          tenantId: t.id,
+          insumoId: insumo.id,
+          quantidadeInicial: new Prisma.Decimal("1000"),
+          quantidade: new Prisma.Decimal("1000"),
+          custoUnitario: new Prisma.Decimal("0.05"),
+          semOrigem: false,
+        },
+      });
+      await prismaTest.stockLote.create({
+        data: {
+          tenantId: t.id,
+          insumoId: insumo.id,
+          quantidadeInicial: new Prisma.Decimal("500"),
+          quantidade: new Prisma.Decimal("500"),
+          custoUnitario: new Prisma.Decimal("0.07"),
+          semOrigem: false,
+        },
+      });
+
+      const req: any = { params: { tenantSlug: "test-estoque" } };
+      const res = mockRes();
+      await listarInsumos(req, res);
+
+      expect(res.statusCode).toBeUndefined(); // res.json não retorna statusCode
+      expect(res.body).toBeInstanceOf(Array);
+      const acucar = res.body.find((i: any) => i.id === insumo.id);
+      expect(acucar).toBeDefined();
+      expect(acucar.quantidade).toBe("1500");
+      // A média ponderada arredondada a 6 decimais é 0.056667,
+      // e Prisma.Decimal.toString() normaliza para a representação mínima
+      expect(acucar.custoMedio).toBe("0.056667");
+    });
+
+    it("retorna custoMedio = '0' quando nenhum lote se qualifica", async () => {
+      const t = await prismaTest.tenant.upsert({
+        where: { slug: "test-estoque" },
+        update: {},
+        create: { slug: "test-estoque", nome: "T", main_color: "#000", OnClose: false },
+      });
+      const insumo = await prismaTest.insumo.create({
+        data: { tenantId: t.id, nome: "Sal", unidadeBase: "g" },
+      });
+
+      // Criar stock com saldo zero
+      await prismaTest.stock.create({
+        data: {
+          tenantId: t.id,
+          insumoId: insumo.id,
+          quantidade: new Prisma.Decimal("0"),
+        },
+      });
+
+      // Apenas um lote virtual (semOrigem = true), que é excluído
+      await prismaTest.stockLote.create({
+        data: {
+          tenantId: t.id,
+          insumoId: insumo.id,
+          quantidadeInicial: new Prisma.Decimal("100"),
+          quantidade: new Prisma.Decimal("100"),
+          custoUnitario: new Prisma.Decimal("0.03"),
+          semOrigem: true,
+        },
+      });
+
+      const req: any = { params: { tenantSlug: "test-estoque" } };
+      const res = mockRes();
+      await listarInsumos(req, res);
+
+      expect(res.body).toBeInstanceOf(Array);
+      const sal = res.body.find((i: any) => i.id === insumo.id);
+      expect(sal).toBeDefined();
+      expect(sal.custoMedio).toBe("0");
+    });
   });
 });
