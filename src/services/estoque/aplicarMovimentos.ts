@@ -26,17 +26,46 @@ const CRIA_LOTE: TipoMovimento[] = ["ENTRADA_COMPRA", "PRODUCAO_ENTRADA"];
  * Grava movimentos no razão e atualiza os lotes e o agregado, na mesma
  * transação.
  *
+ * CONTRATO DE PRÉ-AGREGAÇÃO: o chamador deve agrupar por insumo+tipo os
+ * movimentos desta lista ANTES de chamar esta função. A constraint
+ * @@unique([orderId, insumoId, tipo, loteId]) permite só uma linha de
+ * StockMovement por combinação desses quatro campos; duas entradas deste
+ * array para o mesmo insumo+tipo sob o mesmo orderId, por exemplo, fariam
+ * o segundo INSERT do razão violar a constraint e abortar a transação
+ * inteira. Dentro de UMA entrada, o consumo FEFO já acumula por lote
+ * internamente (ver consumirFefo) - é só entre entradas distintas desta
+ * lista que a responsabilidade de agregar é do chamador.
+ *
  * Quatro caminhos, decididos por tipo e sinal:
  *   1. `loteId` explícito  -> aplica naquele lote (estorno)
  *   2. tipo em CRIA_LOTE   -> cria lote novo
  *   3. positivo, outro tipo-> lote virtual (ajuste sem procedência)
  *   4. negativo            -> consome FEFO, sobra vai ao virtual
  *
- * ORDEM DE TRAVA vs ORDEM DE CONSUMO: os movimentos são processados em ordem
- * crescente de `insumoId` (evita deadlock entre insumos), e dentro de cada
- * insumo TODOS os lotes são travados em ordem de `id` antes de qualquer
- * decisão. O FEFO acontece em memória, sobre linhas já travadas. Travar na
- * ordem do FEFO permitiria duas transações se cruzarem.
+ * ORDEM DE TRAVA: antes de decidir o caminho, travarLotesDoInsumo() trava
+ * TODOS os lotes do insumo (real e virtual), numa sequência FIXA e IGUAL
+ * para os quatro caminhos:
+ *   (a) garante e trava o lote virtual PRIMEIRO, fora da ordem de id
+ *       (garantirLoteVirtual: INSERT ... ON CONFLICT DO NOTHING, depois
+ *       SELECT ... FOR UPDATE);
+ *   (b) só depois trava todo o resto (o virtual entra de novo aqui,
+ *       redundante mas inofensivo) em ordem crescente de `id`.
+ * É essa sequência fixa - virtual sempre primeiro, "fora de ordem" - que
+ * faz toda transação concorrente pedir as travas na MESMA sequência. A
+ * ordem crescente de id sozinha não bastaria: sem o prefixo do virtual, o
+ * caminho 1 (loteId explícito) travaria só o lote alvo, e duas transações
+ * de estorno em lotes diferentes do mesmo insumo poderiam se cruzar (A
+ * trava o lote 5 e quer o 9, B trava o 9 e quer o 5 - deadlock). Travar
+ * TODOS os lotes upfront, sempre na mesma sequência, elimina isso.
+ *
+ * A mesma trava fecha, de brinde, o lost-update do agregado: sem ela,
+ * duas ENTRADA_COMPRA concorrentes no mesmo insumo cada uma computaria
+ * SUM(StockLote) sem ver o INSERT ainda não commitado da outra, e a
+ * segunda escrita em Stock.quantidade apagaria a primeira - a
+ * reconciliação acusaria divergência sem nenhum UPDATE incorreto visível.
+ *
+ * O FEFO acontece em memória, sobre linhas já travadas por
+ * travarLotesDoInsumo. Nenhuma trava nova é adquirida depois de reordenar.
  */
 export async function aplicarMovimentos(
   tx: Prisma.TransactionClient,
@@ -46,15 +75,18 @@ export async function aplicarMovimentos(
   const ordenados = [...movimentos].sort((a, b) => a.insumoId - b.insumoId);
 
   for (const mov of ordenados) {
+    const { virtualId, lotes } = await travarLotesDoInsumo(
+      tx, mov.insumoId, origem.tenantId
+    );
+
     if (mov.loteId !== undefined) {
-      await aplicarEmLote(tx, mov, origem, mov.loteId);
+      await aplicarEmLote(tx, mov, origem, mov.loteId, lotes);
     } else if (CRIA_LOTE.includes(mov.tipo)) {
       await criarLoteEMovimento(tx, mov, origem);
     } else if (mov.quantidade.greaterThan(0)) {
-      const virtual = await garantirLoteVirtual(tx, mov.insumoId, origem.tenantId);
-      await aplicarEmLote(tx, mov, origem, virtual);
+      await aplicarEmLote(tx, mov, origem, virtualId, lotes);
     } else {
-      await consumirFefo(tx, mov, origem);
+      await consumirFefo(tx, mov, origem, virtualId, lotes);
     }
     await recalcularAgregado(tx, mov.insumoId, origem.tenantId);
   }
@@ -79,6 +111,30 @@ async function garantirLoteVirtual(
   return linha.id;
 }
 
+/**
+ * Trava TODOS os lotes (real e virtual) de um insumo, na sequência fixa
+ * descrita na docstring de aplicarMovimentos: virtual primeiro, fora de
+ * ordem, depois todo o resto em ordem crescente de id. Chamada no início
+ * do loop, para TODO movimento, antes de qualquer if que escolha caminho -
+ * é isso que torna a sequência de trava idêntica entre transações e fecha
+ * o lost-update do agregado (ver docstring acima).
+ */
+async function travarLotesDoInsumo(
+  tx: Prisma.TransactionClient, insumoId: number, tenantId: number
+): Promise<{ virtualId: number; lotes: LoteConsumivel[] }> {
+  const virtualId = await garantirLoteVirtual(tx, insumoId, tenantId);
+
+  const lotes = await tx.$queryRaw<LoteConsumivel[]>`
+    SELECT id, quantidade, "custoUnitario", validade, "semOrigem"
+    FROM "StockLote"
+    WHERE "insumoId" = ${insumoId}
+    ORDER BY id
+    FOR UPDATE
+  `;
+
+  return { virtualId, lotes };
+}
+
 async function criarLoteEMovimento(
   tx: Prisma.TransactionClient, mov: MovimentoInput, origem: OrigemMovimento
 ): Promise<void> {
@@ -101,15 +157,16 @@ async function criarLoteEMovimento(
   await gravarMovimento(tx, mov, origem, lote.id, mov.quantidade, mov.custoUnitario);
 }
 
-/** Aplica um delta a um lote já existente, travando-o. */
+/**
+ * Aplica um delta a um lote já existente. Não trava nada: o lote já veio
+ * travado em `lotes`, preenchido por travarLotesDoInsumo antes de decidir
+ * o caminho.
+ */
 async function aplicarEmLote(
   tx: Prisma.TransactionClient, mov: MovimentoInput,
-  origem: OrigemMovimento, loteId: number
+  origem: OrigemMovimento, loteId: number, lotes: LoteConsumivel[]
 ): Promise<void> {
-  const [lote] = await tx.$queryRaw<{ quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]>`
-    SELECT quantidade, "custoUnitario" FROM "StockLote"
-    WHERE id = ${loteId} FOR UPDATE
-  `;
+  const lote = lotes.find((l) => l.id === loteId);
   if (!lote) {
     throw new Error(`Lote ${loteId} não encontrado ao aplicar movimento.`);
   }
@@ -121,46 +178,51 @@ async function aplicarEmLote(
   await gravarMovimento(tx, mov, origem, loteId, mov.quantidade, custo);
 }
 
+/**
+ * Consome FEFO sobre lotes já travados (travarLotesDoInsumo). Acumula o
+ * delta por loteId num Map antes de escrever: se o lote virtual tiver
+ * saldo positivo (de um ajuste anterior), ele participa do FEFO como
+ * qualquer lote e PODE também receber a sobra sem cobertura no mesmo
+ * movimento - duas linhas de StockMovement para o mesmo loteId sob o
+ * mesmo orderId+tipo violariam @@unique([orderId, insumoId, tipo, loteId]).
+ * Por isso emite no máximo UM movimento por lote ao final, com o delta
+ * total.
+ */
 async function consumirFefo(
-  tx: Prisma.TransactionClient, mov: MovimentoInput, origem: OrigemMovimento
+  tx: Prisma.TransactionClient, mov: MovimentoInput, origem: OrigemMovimento,
+  virtualId: number, travados: LoteConsumivel[]
 ): Promise<void> {
-  const virtualId = await garantirLoteVirtual(tx, mov.insumoId, origem.tenantId);
-
-  // Trava TODOS os lotes deste insumo, em ordem de id. Ordem consistente
-  // entre transações => sem deadlock. O virtual já está travado acima.
-  const travados = await tx.$queryRaw<LoteConsumivel[]>`
-    SELECT id, quantidade, "custoUnitario", validade, "semOrigem"
-    FROM "StockLote"
-    WHERE "insumoId" = ${mov.insumoId}
-    ORDER BY id
-    FOR UPDATE
-  `;
+  const deltas = new Map<number, Prisma.Decimal>();
+  const custos = new Map<number, Prisma.Decimal>();
 
   let restante = mov.quantidade.negated();   // positivo: quanto falta consumir
 
   for (const lote of ordenarFefo(travados)) {
     if (restante.lessThanOrEqualTo(0)) break;
     const tirar = Prisma.Decimal.min(lote.quantidade, restante);
-    await tx.stockLote.update({
-      where: { id: lote.id },
-      data: { quantidade: lote.quantidade.sub(tirar) },
-    });
-    await gravarMovimento(
-      tx, mov, origem, lote.id, tirar.negated(), lote.custoUnitario
-    );
+    deltas.set(lote.id, (deltas.get(lote.id) ?? ZERO).sub(tirar));
+    custos.set(lote.id, lote.custoUnitario);
     restante = restante.sub(tirar);
   }
 
   if (restante.greaterThan(0)) {
     // Sem cobertura: o resto vai ao virtual, com custo indefinido (0).
-    const [virtual] = await tx.$queryRaw<{ quantidade: Prisma.Decimal }[]>`
-      SELECT quantidade FROM "StockLote" WHERE id = ${virtualId}
-    `;
+    // Acumula no mesmo delta caso o virtual já tenha entrado no loop acima.
+    deltas.set(virtualId, (deltas.get(virtualId) ?? ZERO).sub(restante));
+    custos.set(virtualId, ZERO);
+  }
+
+  // Uma atualização + um movimento por lote, na ordem em que cada lote foi
+  // tocado pela primeira vez (FEFO, depois virtual) - preserva o saldoApos
+  // incremental correto: cada gravarMovimento lê o SUM depois do UPDATE
+  // imediatamente anterior, nunca depois de todos de uma vez.
+  for (const [loteId, delta] of deltas) {
+    const atual = travados.find((l) => l.id === loteId)?.quantidade ?? ZERO;
     await tx.stockLote.update({
-      where: { id: virtualId },
-      data: { quantidade: virtual.quantidade.sub(restante) },
+      where: { id: loteId },
+      data: { quantidade: atual.add(delta) },
     });
-    await gravarMovimento(tx, mov, origem, virtualId, restante.negated(), ZERO);
+    await gravarMovimento(tx, mov, origem, loteId, delta, custos.get(loteId)!);
   }
 }
 
@@ -188,7 +250,12 @@ async function gravarMovimento(
   });
 }
 
-/** Stock.quantidade é agregado dos lotes — leitura rápida, não fonte de verdade. */
+/**
+ * Stock.quantidade é agregado dos lotes - leitura rápida, não fonte de
+ * verdade. Só é seguro contra lost-update porque o chamador (o loop de
+ * aplicarMovimentos) já passou por travarLotesDoInsumo antes de chegar
+ * aqui, e mantém a trava até o fim da transação.
+ */
 async function recalcularAgregado(
   tx: Prisma.TransactionClient, insumoId: number, tenantId: number
 ): Promise<void> {

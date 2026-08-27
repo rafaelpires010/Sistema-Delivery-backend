@@ -35,12 +35,21 @@ describe("aplicarMovimentos com lotes", () => {
         }], { tenantId }));
     }
 
+    // travarLotesDoInsumo garante o lote virtual (qtd 0) em TODO movimento,
+    // inclusive entrada - é o que fecha o lost-update do agregado (fix 1).
+    // Os dois reais são o que este teste quer verificar; filtra o virtual.
     const lotes = await prismaTest.stockLote.findMany({
-      where: { insumoId: queijoId }, orderBy: { id: "asc" },
+      where: { insumoId: queijoId, semOrigem: false }, orderBy: { id: "asc" },
     });
     expect(lotes).toHaveLength(2);
     expect(lotes.map((l) => l.custoUnitario.toFixed(2))).toEqual(["0.04", "0.06"]);
     expect(await saldoInsumo(queijoId)).toBe("2000");
+
+    const virtuais = await prismaTest.stockLote.findMany({
+      where: { insumoId: queijoId, semOrigem: true },
+    });
+    expect(virtuais).toHaveLength(1);
+    expect(virtuais[0].quantidade.toString()).toBe("0");
   });
 
   it("saida ATRAVESSA lotes em ordem FEFO, um movimento por lote", async () => {
@@ -59,6 +68,11 @@ describe("aplicarMovimentos com lotes", () => {
         custoUnitario: D("0.20"), validade: new Date("2026-09-01"),
       }], { tenantId }));
 
+    const [loteQueVenceDepois, loteQueVenceAntes] = await prismaTest.stockLote.findMany({
+      where: { insumoId: queijoId, semOrigem: false },
+      orderBy: { id: "asc" },
+    });
+
     // consome 350: esgota o de 200 (vence antes) e tira 150 do de 300
     await prismaTest.$transaction((tx) =>
       aplicarMovimentos(tx, [{
@@ -75,6 +89,11 @@ describe("aplicarMovimentos com lotes", () => {
     expect(saidas[0].custoUnitario.toFixed(2)).toBe("0.20");
     expect(saidas[1].quantidade.toString()).toBe("-150");
     expect(saidas[1].custoUnitario.toFixed(2)).toBe("0.10");
+    // o loteId de cada saida aponta para o lote correto
+    expect(saidas[0].loteId).toBe(loteQueVenceAntes.id);
+    expect(saidas[1].loteId).toBe(loteQueVenceDepois.id);
+    // saldoApos e o agregado DEPOIS de cada escrita
+    expect(saidas.map((s) => s.saldoApos.toString())).toEqual(["300", "150"]);
     expect(await saldoInsumo(queijoId)).toBe("150");
   });
 
@@ -131,6 +150,58 @@ describe("aplicarMovimentos com lotes", () => {
     });
     expect(virtual.quantidade.toString()).toBe("500");
     expect(virtual.validade).toBeNull();
+  });
+
+  it("virtual participa do FEFO E recebe a sobra no mesmo movimento, sem duplicar loteId", async () => {
+    const { tenantId, queijoId } = await cenario();
+
+    // real: 50 unidades. virtual: 30 (positivo, via ajuste).
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(50), tipo: "ENTRADA_COMPRA",
+        custoUnitario: D("0.10"), validade: new Date("2026-10-01"),
+      }], { tenantId }));
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(30), tipo: "AJUSTE_INVENTARIO",
+        custoUnitario: D(0),
+      }], { tenantId, motivo: "contagem" }));
+
+    // vende 100 COM orderId real: o Postgres nao compara NULLs em indice
+    // unico, entao so um orderId de verdade expoe o bug do finding 2. Sem a
+    // agregacao por lote do fix, isto geraria duas linhas de StockMovement
+    // para o mesmo loteId (virtual) sob o mesmo orderId+tipo e violaria
+    // @@unique([orderId, insumoId, tipo, loteId]) - a promise rejeitaria
+    // com P2002 em vez de resolver.
+    const fp = await prismaTest.formasPagamento.create({
+      data: { nome: "Dinheiro", tipo: "DINHEIRO", tenantId },
+    });
+    const order = await prismaTest.order.create({
+      data: { id_tenant: tenantId, formaPagamentoId: fp.id, troco: 0,
+              shippingPrice: 0, preco: 0, subtotal: 0, status: "preparing",
+              origem: "DELIVERY", tempo_estimado: 30 },
+    });
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(-100), tipo: "SAIDA_VENDA",
+      }], { tenantId, orderId: order.id }));
+
+    const saidas = await prismaTest.stockMovement.findMany({
+      where: { insumoId: queijoId, tipo: "SAIDA_VENDA" },
+      orderBy: { id: "asc" },
+    });
+    // uma linha para o real (esgotado), uma so para o virtual (FEFO + sobra
+    // acumulados), nunca duas para o mesmo loteId
+    expect(saidas).toHaveLength(2);
+    expect(new Set(saidas.map((s) => s.loteId)).size).toBe(2);
+    expect(saidas[0].quantidade.toString()).toBe("-50");
+    expect(saidas[1].quantidade.toString()).toBe("-50"); // -30 (FEFO) + -20 (sobra)
+
+    const virtualDepois = await prismaTest.stockLote.findFirstOrThrow({
+      where: { insumoId: queijoId, semOrigem: true },
+    });
+    expect(virtualDepois.quantidade.toString()).toBe("-20"); // 30 - 50
+    expect(await saldoInsumo(queijoId)).toBe("-20"); // 0 (real) + -20 (virtual)
   });
 
   it("entrada sem custoUnitario e rejeitada com mensagem clara", async () => {
