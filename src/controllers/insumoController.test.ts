@@ -130,6 +130,11 @@ describe("insumo no banco", () => {
       expect(acucar.custoMedio).toBe("0.056667");
     });
 
+    // Atencao: este teste NAO guarda a correcao de precisao — as duas
+    // versoes da query devolvem literal nesta perna do CASE. O que ele
+    // guarda e a exclusao do lote virtual: sem o filtro
+    // `semOrigem = false` no join, o lote abaixo se qualificaria e o
+    // custoMedio viria "0.03" em vez de "0".
     it("retorna custoMedio = '0' quando nenhum lote se qualifica", async () => {
       const t = await prismaTest.tenant.upsert({
         where: { slug: "test-estoque" },
@@ -169,6 +174,29 @@ describe("insumo no banco", () => {
       const sal = res.body.find((i: any) => i.id === insumo.id);
       expect(sal).toBeDefined();
       expect(sal.custoMedio).toBe("0");
+    });
+
+    it("inclui insumo sem lote algum e sem linha em Stock", async () => {
+      // O filtro dos lotes esta no ON do LEFT JOIN, nao no WHERE. Se
+      // migrasse para o WHERE, o insumo desapareceria da lista em vez de
+      // aparecer zerado — um insumo recem-cadastrado sumiria da tela.
+      const t = await prismaTest.tenant.upsert({
+        where: { slug: "test-estoque" },
+        update: {},
+        create: { slug: "test-estoque", nome: "T", main_color: "#000", OnClose: false },
+      });
+      const insumo = await prismaTest.insumo.create({
+        data: { tenantId: t.id, nome: "Oregano", unidadeBase: "g" },
+      });
+
+      const req: any = { params: { tenantSlug: "test-estoque" } };
+      const res = mockRes();
+      await listarInsumos(req, res);
+
+      const oregano = res.body.find((i: any) => i.id === insumo.id);
+      expect(oregano).toBeDefined();
+      expect(oregano.quantidade).toBe("0");
+      expect(oregano.custoMedio).toBe("0");
     });
   });
 });

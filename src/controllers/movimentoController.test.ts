@@ -802,6 +802,58 @@ describe("movimentoController (integração)", () => {
       expect(res.body[0].insumoId).toBe(queijoT1.id);
     });
 
+    it("expoe o lote de cada movimento, real e virtual", async () => {
+      // Regressao encontrada na verificacao ponta a ponta (Task 8): a
+      // resposta omitia loteId, e conferir QUAL lote uma saida consumiu
+      // exigia abrir o Postgres na mao — justamente a garantia que esta
+      // reescrita existe para dar. Nenhum teste afirmava o campo, por
+      // isso a omissao passou por 104 testes verdes.
+      const t = await montarTenant("test-mov-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+
+      await registrarEntrada(
+        {
+          params: { tenantSlug: t.slug },
+          body: {
+            insumoId: queijo.id, quantidade: "1000",
+            custoTotal: "50", validade: "2026-12-01",
+          },
+        } as any,
+        mockRes()
+      );
+      // Perda maior que o saldo: o que nao tem lote de origem cai no
+      // lote virtual, e a resposta precisa distinguir os dois.
+      await registrarPerda(
+        {
+          params: { tenantSlug: t.slug },
+          body: { insumoId: queijo.id, quantidade: "1500", motivo: "Enchente" },
+        } as any,
+        mockRes()
+      );
+
+      const req: any = { params: { tenantSlug: t.slug }, query: {} };
+      const res = mockRes();
+      await listarMovimentos(req, res);
+
+      const entrada = res.body.find((m: any) => m.tipo === "ENTRADA_COMPRA");
+      expect(entrada.loteId).toEqual(expect.any(Number));
+      expect(entrada.loteSemOrigem).toBe(false);
+      expect(new Date(entrada.loteValidade).toISOString().slice(0, 10))
+        .toBe("2026-12-01");
+
+      const perdas = res.body.filter((m: any) => m.tipo === "PERDA");
+      const noLoteReal = perdas.find((m: any) => m.loteSemOrigem === false);
+      const noVirtual = perdas.find((m: any) => m.loteSemOrigem === true);
+      expect(noLoteReal).toBeDefined();
+      expect(noVirtual).toBeDefined();
+      // O lote real cobriu 1000; os 500 restantes nao tinham origem.
+      expect(noLoteReal!.quantidade).toBe("-1000");
+      expect(noVirtual!.quantidade).toBe("-500");
+      expect(noLoteReal!.loteId).toBe(entrada.loteId);
+      expect(noVirtual!.loteId).not.toBe(entrada.loteId);
+      expect(noVirtual!.loteValidade).toBeNull();
+    });
+
     it("recusa quando o tenant não existe, com 404", async () => {
       const req: any = { params: { tenantSlug: "tenant-inexistente" }, query: {} };
       const res = mockRes();

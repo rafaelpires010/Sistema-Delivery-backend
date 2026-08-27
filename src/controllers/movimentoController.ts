@@ -460,7 +460,13 @@ export const listarMovimentos = async (req: Request, res: Response) => {
             }
           : {}),
       },
-      include: { insumo: { select: { nome: true, unidadeBase: true } } },
+      include: {
+        insumo: { select: { nome: true, unidadeBase: true } },
+        // O lote e a razao de ser desta reescrita: sem ele na resposta,
+        // saber QUAL lote uma saida consumiu exige ler o Postgres na mao.
+        // Encontrado na verificacao ponta a ponta (Task 8).
+        lote: { select: { validade: true, semOrigem: true } },
+      },
       orderBy: { id: "desc" },
       take: 500,
     });
@@ -476,6 +482,11 @@ export const listarMovimentos = async (req: Request, res: Response) => {
         custoUnitario: m.custoUnitario.toString(),
         saldoApos: m.saldoApos.toString(),
         orderId: m.orderId,
+        // Campos novos, aditivos: o frontend ja construido ignora o que
+        // nao conhece. loteId nulo = movimento da era pre-lote.
+        loteId: m.loteId,
+        loteValidade: m.lote?.validade ?? null,
+        loteSemOrigem: m.lote?.semOrigem ?? null,
         motivo: m.motivo,
         data: m.created_at,
       }))
