@@ -24,23 +24,44 @@ export const listarInsumos = async (req: Request, res: Response) => {
     if (!tenant)
       return res.status(404).json({ error: "Tenant não encontrado." });
 
-    const insumos = await prisma.insumo.findMany({
-      where: { tenantId: tenant.id },
-      include: { saldo: true },
-      orderBy: { nome: "asc" },
-    });
+    // Derive custoMedio from positive-quantity lotes, excluding virtual lotes.
+    // Only lotes with quantidade > 0 participate in the weighted average,
+    // and the virtual lote (semOrigem: true) is excluded regardless of sign.
+    // If no lote qualifies, custoMedio is "0".
+    const insumos = await prisma.$queryRaw<
+      Array<{
+        id: number;
+        nome: string;
+        unidadeBase: string;
+        ativo: boolean;
+        estoqueMinimo: string;
+        tipo: string;
+        codigo: string | null;
+        quantidade: string;
+        custoMedio: string;
+      }>
+    >`
+      SELECT
+        i.id,
+        i.nome,
+        i."unidadeBase",
+        i.ativo,
+        i."estoqueMinimo"::text AS "estoqueMinimo",
+        i.tipo,
+        i.codigo,
+        COALESCE(s.quantidade, 0)::text AS quantidade,
+        CASE WHEN COALESCE(SUM(l.quantidade), 0) > 0
+             THEN (SUM(l.quantidade * l."custoUnitario") / SUM(l.quantidade))::text
+             ELSE '0' END AS "custoMedio"
+      FROM "Insumo" i
+      LEFT JOIN "Stock" s ON s."insumoId" = i.id
+      LEFT JOIN "StockLote" l ON l."insumoId" = i.id AND l.quantidade > 0 AND l."semOrigem" = false
+      WHERE i."tenantId" = ${tenant.id}
+      GROUP BY i.id, i.nome, i."unidadeBase", i.ativo, i."estoqueMinimo", i.tipo, i.codigo, s.quantidade
+      ORDER BY i.nome ASC
+    `;
 
-    return res.json(
-      insumos.map((i) => ({
-        id: i.id,
-        nome: i.nome,
-        unidadeBase: i.unidadeBase,
-        ativo: i.ativo,
-        estoqueMinimo: i.estoqueMinimo.toString(),
-        quantidade: (i.saldo?.quantidade ?? new Prisma.Decimal(0)).toString(),
-        custoMedio: (i.saldo?.custoMedio ?? new Prisma.Decimal(0)).toString(),
-      }))
-    );
+    return res.json(insumos);
   } catch (e) {
     console.error("Erro ao listar insumos:", e);
     return res.status(500).json({ error: "Erro ao listar insumos." });
