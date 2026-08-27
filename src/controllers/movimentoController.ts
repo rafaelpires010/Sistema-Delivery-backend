@@ -228,7 +228,7 @@ export const registrarAjuste = async (req: Request, res: Response) => {
     const ctx = await contexto(tenantSlug, parseId(insumoId));
     if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
 
-    // FIX ROUND 1 / CRÍTICO 1: a leitura do saldo PRECISA acontecer dentro
+    // A leitura do saldo PRECISA acontecer dentro
     // da mesma transação que grava o ajuste — ler fora e escrever depois
     // (TOCTOU) deixa invisível um movimento concorrente que mude o saldo
     // nesse intervalo, e o ajuste para de refletir a contagem física real
@@ -248,13 +248,14 @@ export const registrarAjuste = async (req: Request, res: Response) => {
     // seguro contra a TOCTOU.
     const resultado = await prisma.$transaction(
       async (tx) => {
-        // Stock.custoMedio não existe mais (Task 1): o custo vigente agora é
+        // Stock.custoMedio foi aposentado (o estoque agora é por lote): o
+        // custo vigente agora é
         // a média ponderada dos LOTES reais de quantidade positiva — travados
         // aqui via travarLotesDoInsumo (a ÚNICA forma correta, ver
         // aplicarMovimentos.ts) e agregados em memória (ver mediaPonderada).
         // O lote virtual entra na trava (sempre entra) mas é excluído da
         // média: seu custo não é uma compra real e poluiria a média para
-        // baixo (Important da revisão — ver aplicarMovimentos.test.ts).
+        // baixo — ver aplicarMovimentos.test.ts.
         const { lotes } = await travarLotesDoInsumo(tx, ctx.insumo.id, ctx.tenant.id);
         const lotesPositivos = lotes.filter(
           (l) => !l.semOrigem && l.quantidade.greaterThan(0)
@@ -317,31 +318,31 @@ export const registrarAjuste = async (req: Request, res: Response) => {
 /**
  * Custo unitário do produzido = custo dos insumos consumidos / rendimento total.
  *
- * Stock.custoMedio não existe mais (Task 1): o custo de cada insumo consumido
- * agora vem dos LOTES reais que o FEFO consumiria — a média ponderada dos
- * lotes de quantidade positiva, SEM o lote virtual (custo sem procedência,
- * poluiria a média — Important da revisão, ver aplicarMovimentos.test.ts).
+ * Stock.custoMedio foi aposentado (o estoque agora é por lote): o custo de
+ * cada insumo consumido agora vem dos LOTES reais que o FEFO consumiria —
+ * a média ponderada dos lotes de quantidade positiva, SEM o lote virtual
+ * (custo sem procedência, poluiria a média — ver aplicarMovimentos.test.ts).
  *
- * FIX ROUND 1: precisa rodar DENTRO da mesma transação que vai gravar o
+ * Precisa rodar DENTRO da mesma transação que vai gravar o
  * consumo e a entrada, travando os lotes — a mesma razão do ajuste de
  * inventário (ver registrarAjuste). Ler fora da transação cozinharia um
  * custo que um movimento concorrente já pode ter mudado até o commit,
  * silenciosamente.
  *
- * FIX ROUND 2: a trava aqui precisa cobrir o MESMO conjunto de insumos, na
+ * A trava aqui precisa cobrir o MESMO conjunto de insumos, na
  * MESMA ordem, que aplicarMovimentos vai travar logo em seguida — consumidos
  * + produzido, ascendente por insumoId. Travar só os consumidos aqui e deixar
  * o produzido ser travado por último (por aplicarMovimentos, dentro do seu
  * próprio conjunto maior) quebra a ordem global de aquisição sempre que o id
  * do produzido não é o maior do conjunto: duas produções concorrentes e
  * mutuamente dependentes (A produz P1 consumindo P2, B produz P2 consumindo
- * P1) travariam em sentidos opostos e deadlockariam. O detectarCiclo da Task
- * 9 barra esse cenário hoje na criação da ficha, mas uma garantia de deadlock
+ * P1) travariam em sentidos opostos e deadlockariam. O detectarCiclo da
+ * criação da ficha barra esse cenário hoje, mas uma garantia de deadlock
  * não deveria depender de outra camada continuar correta — por isso o
  * produzido entra no mesmo laço de trava abaixo, mesmo sem precisar do custo
  * dele.
  *
- * CRÍTICO 2 (revisão): a trava por insumo abaixo é travarLotesDoInsumo() —
+ * A trava por insumo abaixo é travarLotesDoInsumo() —
  * a única forma correta (ver aplicarMovimentos.ts). Uma versão anterior
  * usava `SELECT ... FROM "StockLote" WHERE quantidade > 0 FOR UPDATE`
  * direto, que PULA o lote virtual (ele fica em 0 no estado normal, então
@@ -413,7 +414,7 @@ export const registrarProducao = async (req: Request, res: Response) => {
         .json({ error: "Insumo não tem ficha de produção cadastrada." });
     }
 
-    // FIX ROUND 1: custoDaProducao entra na mesma transação que aplica os
+    // custoDaProducao entra na mesma transação que aplica os
     // movimentos — ver o comentário na função. As duas pernas continuam
     // atômicas entre si (já eram); o que muda é que o custo que alimenta a
     // perna de entrada agora vem de uma leitura travada, não de uma leitura
@@ -493,8 +494,8 @@ export const listarMovimentos = async (req: Request, res: Response) => {
       include: {
         insumo: { select: { nome: true, unidadeBase: true } },
         // O lote e a razao de ser desta reescrita: sem ele na resposta,
-        // saber QUAL lote uma saida consumiu exige ler o Postgres na mao.
-        // Encontrado na verificacao ponta a ponta (Task 8).
+        // saber QUAL lote uma saida consumiu exige ler o Postgres na mao —
+        // achado na verificacao ponta a ponta do fluxo de venda.
         lote: { select: { validade: true, semOrigem: true } },
       },
       orderBy: { id: "desc" },

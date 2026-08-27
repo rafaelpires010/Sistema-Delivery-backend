@@ -78,7 +78,7 @@ export const salvarFicha = async (req: Request, res: Response) => {
     if (!produto)
       return res.status(404).json({ error: "Produto não encontrado." });
 
-    // DÍVIDA (revisão anterior): `aplicarMovimentos` (Task 5) não checa
+    // DÍVIDA (revisão anterior): `aplicarMovimentos` não checa
     // tenant — é primitiva de baixo nível, por design. Este é o caminho
     // pelo qual um insumoId de outro tenant entraria numa ficha: se
     // entrasse, a venda de um tenant baixaria o estoque de outro. Todo
