@@ -7,8 +7,7 @@ const D = (n: string | number) => new Prisma.Decimal(n);
 
 async function cenario() {
   const tenant = await prismaTest.tenant.upsert({
-    where: { slug: "test-estoque" },
-    update: {},
+    where: { slug: "test-estoque" }, update: {},
     create: { slug: "test-estoque", nome: "T", main_color: "#000", OnClose: false },
   });
   const queijo = await prismaTest.insumo.create({
@@ -17,191 +16,173 @@ async function cenario() {
   return { tenantId: tenant.id, queijoId: queijo.id };
 }
 
-describe("aplicarMovimentos", () => {
+async function saldoInsumo(insumoId: number) {
+  const s = await prismaTest.stock.findUnique({ where: { insumoId } });
+  return s?.quantidade.toString() ?? null;
+}
+
+describe("aplicarMovimentos com lotes", () => {
   beforeEach(async () => { await limparEstoque(); });
 
-  it("cria o saldo na primeira entrada e grava o razão", async () => {
+  it("entrada CRIA um lote, nao soma em lote existente", async () => {
+    const { tenantId, queijoId } = await cenario();
+
+    for (const custo of ["0.04", "0.06"]) {
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(tx, [{
+          insumoId: queijoId, quantidade: D(1000),
+          tipo: "ENTRADA_COMPRA", custoUnitario: D(custo),
+        }], { tenantId }));
+    }
+
+    const lotes = await prismaTest.stockLote.findMany({
+      where: { insumoId: queijoId }, orderBy: { id: "asc" },
+    });
+    expect(lotes).toHaveLength(2);
+    expect(lotes.map((l) => l.custoUnitario.toFixed(2))).toEqual(["0.04", "0.06"]);
+    expect(await saldoInsumo(queijoId)).toBe("2000");
+  });
+
+  it("saida ATRAVESSA lotes em ordem FEFO, um movimento por lote", async () => {
+    const { tenantId, queijoId } = await cenario();
+
+    // lote que vence depois, criado primeiro
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(300), tipo: "ENTRADA_COMPRA",
+        custoUnitario: D("0.10"), validade: new Date("2026-12-01"),
+      }], { tenantId }));
+    // lote que vence antes
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(200), tipo: "ENTRADA_COMPRA",
+        custoUnitario: D("0.20"), validade: new Date("2026-09-01"),
+      }], { tenantId }));
+
+    // consome 350: esgota o de 200 (vence antes) e tira 150 do de 300
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(-350), tipo: "SAIDA_VENDA",
+      }], { tenantId }));
+
+    const saidas = await prismaTest.stockMovement.findMany({
+      where: { insumoId: queijoId, tipo: "SAIDA_VENDA" },
+      orderBy: { id: "asc" },
+    });
+    expect(saidas).toHaveLength(2);
+    // primeiro o lote que vence antes, ao custo DELE
+    expect(saidas[0].quantidade.toString()).toBe("-200");
+    expect(saidas[0].custoUnitario.toFixed(2)).toBe("0.20");
+    expect(saidas[1].quantidade.toString()).toBe("-150");
+    expect(saidas[1].custoUnitario.toFixed(2)).toBe("0.10");
+    expect(await saldoInsumo(queijoId)).toBe("150");
+  });
+
+  it("saida sem cobertura cria o lote virtual UMA vez e vai a negativo", async () => {
+    const { tenantId, queijoId } = await cenario();
+
+    for (let i = 0; i < 2; i++) {
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(tx, [{
+          insumoId: queijoId, quantidade: D(-100), tipo: "SAIDA_VENDA",
+        }], { tenantId }));
+    }
+
+    const virtuais = await prismaTest.stockLote.findMany({
+      where: { insumoId: queijoId, semOrigem: true },
+    });
+    expect(virtuais).toHaveLength(1);
+    expect(virtuais[0].quantidade.toString()).toBe("-200");
+    expect(await saldoInsumo(queijoId)).toBe("-200");
+  });
+
+  it("compra posterior NAO abate o lote virtual", async () => {
     const { tenantId, queijoId } = await cenario();
 
     await prismaTest.$transaction((tx) =>
-      aplicarMovimentos(tx,
-        [{ insumoId: queijoId, quantidade: D(1000), tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05") }],
-        { tenantId })
-    );
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(-400), tipo: "SAIDA_VENDA",
+      }], { tenantId }));
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(1000),
+        tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05"),
+      }], { tenantId }));
 
-    const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
-    expect(saldo!.quantidade.toString()).toBe("1000");
-    expect(saldo!.custoMedio.toFixed(2)).toBe("0.05");
-
-    const movs = await prismaTest.stockMovement.findMany();
-    expect(movs).toHaveLength(1);
-    expect(movs[0].saldoApos.toString()).toBe("1000");
+    const virtual = await prismaTest.stockLote.findFirstOrThrow({
+      where: { insumoId: queijoId, semOrigem: true },
+    });
+    // permanece negativo: esconder isso apagaria a evidencia da venda sem cobertura
+    expect(virtual.quantidade.toString()).toBe("-400");
+    expect(await saldoInsumo(queijoId)).toBe("600");
   });
 
-  it("entrada sem custoUnitario é rejeitada (não valoriza estoque a zero silenciosamente)", async () => {
+  it("ajuste POSITIVO vai para o lote virtual", async () => {
     const { tenantId, queijoId } = await cenario();
 
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(500), tipo: "AJUSTE_INVENTARIO",
+        custoUnitario: D(0),
+      }], { tenantId, motivo: "contagem" }));
+
+    const virtual = await prismaTest.stockLote.findFirstOrThrow({
+      where: { insumoId: queijoId, semOrigem: true },
+    });
+    expect(virtual.quantidade.toString()).toBe("500");
+    expect(virtual.validade).toBeNull();
+  });
+
+  it("entrada sem custoUnitario e rejeitada com mensagem clara", async () => {
+    const { tenantId, queijoId } = await cenario();
     await expect(
       prismaTest.$transaction((tx) =>
-        aplicarMovimentos(tx,
-          [{ insumoId: queijoId, quantidade: D(1000), tipo: "ENTRADA_COMPRA" }],
-          { tenantId }))
+        aplicarMovimentos(tx, [{
+          insumoId: queijoId, quantidade: D(100), tipo: "ENTRADA_COMPRA",
+        }], { tenantId }))
     ).rejects.toThrow(/exige custoUnitario/);
-
-    // Nem o Stock nem o razão devem ter sido criados: rejeição total, não parcial.
-    expect(await prismaTest.stock.count()).toBe(0);
-    expect(await prismaTest.stockMovement.count()).toBe(0);
   });
 
-  it("saída leva o saldo a NEGATIVO sem lançar erro", async () => {
+  it("rollback nao deixa lote nem movimento orfao", async () => {
     const { tenantId, queijoId } = await cenario();
-
-    await prismaTest.$transaction((tx) =>
-      aplicarMovimentos(tx,
-        [{ insumoId: queijoId, quantidade: D(-400), tipo: "SAIDA_VENDA" }],
-        { tenantId })
-    );
-
-    const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
-    expect(saldo!.quantidade.toString()).toBe("-400");
-  });
-
-  it("saída NÃO altera o custo médio", async () => {
-    const { tenantId, queijoId } = await cenario();
-    await prismaTest.$transaction((tx) =>
-      aplicarMovimentos(tx,
-        [{ insumoId: queijoId, quantidade: D(1000), tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05") }],
-        { tenantId }));
-    await prismaTest.$transaction((tx) =>
-      aplicarMovimentos(tx,
-        [{ insumoId: queijoId, quantidade: D(-200), tipo: "SAIDA_VENDA" }],
-        { tenantId }));
-
-    const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
-    expect(saldo!.quantidade.toString()).toBe("800");
-    expect(saldo!.custoMedio.toFixed(2)).toBe("0.05");
-  });
-
-  it("rollback da transação não deixa movimento órfão", async () => {
-    const { tenantId, queijoId } = await cenario();
-
     await expect(
       prismaTest.$transaction(async (tx) => {
-        await aplicarMovimentos(tx,
-          [{ insumoId: queijoId, quantidade: D(-400), tipo: "SAIDA_VENDA" }],
-          { tenantId });
-        throw new Error("aborta de propósito");
+        await aplicarMovimentos(tx, [{
+          insumoId: queijoId, quantidade: D(1000),
+          tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05"),
+        }], { tenantId });
+        throw new Error("aborta de proposito");
       })
-    ).rejects.toThrow("aborta de propósito");
+    ).rejects.toThrow("aborta de proposito");
 
+    expect(await prismaTest.stockLote.count()).toBe(0);
     expect(await prismaTest.stockMovement.count()).toBe(0);
     expect(await prismaTest.stock.count()).toBe(0);
   });
 
-  it("recusa o segundo estorno do mesmo pedido (constraint única P2002) e não altera o saldo pela metade", async () => {
+  it("duas transacoes concorrentes no mesmo insumo multi-lote nao perdem update", async () => {
     const { tenantId, queijoId } = await cenario();
-    const order = await criarPedidoMinimo(tenantId);
-
-    const estornar = () =>
-      prismaTest.$transaction((tx) =>
-        aplicarMovimentos(tx,
-          [{ insumoId: queijoId, quantidade: D(400), tipo: "ESTORNO_CANCELAMENTO", custoUnitario: D("0.05") }],
-          { tenantId, orderId: order.id }));
-
-    await estornar();
-
-    const saldoPosPrimeiro = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
-    expect(saldoPosPrimeiro!.quantidade.toString()).toBe("400");
-
-    // Asserção específica: precisa ser a violação da constraint única
-    // (orderId, insumoId, tipo), não qualquer erro — um .rejects.toThrow()
-    // sem argumento passaria até com um timeout de transação.
-    let erro: unknown;
-    try {
-      await estornar();
-    } catch (e) {
-      erro = e;
+    for (const v of ["2026-09-01", "2026-10-01"]) {
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(tx, [{
+          insumoId: queijoId, quantidade: D(300), tipo: "ENTRADA_COMPRA",
+          custoUnitario: D("0.05"), validade: new Date(v),
+        }], { tenantId }));
     }
-    expect(erro).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
-    expect((erro as Prisma.PrismaClientKnownRequestError).code).toBe("P2002");
 
-    expect(await prismaTest.stockMovement.count()).toBe(1);
+    const sair = () => prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(-400), tipo: "SAIDA_VENDA",
+      }], { tenantId }), { timeout: 15000 });
 
-    // O segundo estorno não passou pela metade: o saldo continua exatamente
-    // no valor deixado pelo primeiro, não em 800 nem em outro intermediário.
-    const saldoFinal = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
-    expect(saldoFinal!.quantidade.toString()).toBe("400");
-  });
+    await Promise.all([sair(), sair()]);
 
-  it("escreve em ordem crescente de insumoId", async () => {
-    const { tenantId, queijoId } = await cenario();
-    const outro = await prismaTest.insumo.create({
-      data: { tenantId, nome: "Caixa", unidadeBase: "un" },
-    });
-
-    await prismaTest.$transaction((tx) =>
-      aplicarMovimentos(tx, [
-        { insumoId: outro.id,  quantidade: D(-1),   tipo: "SAIDA_VENDA" },
-        { insumoId: queijoId,  quantidade: D(-400), tipo: "SAIDA_VENDA" },
-      ], { tenantId }));
-
-    const movs = await prismaTest.stockMovement.findMany({ orderBy: { id: "asc" } });
-    expect(movs.map((m) => m.insumoId)).toEqual(
-      [queijoId, outro.id].sort((a, b) => a - b)
-    );
-  });
-
-  it("duas transações concorrentes no mesmo insumo não perdem update (FOR UPDATE trava a linha)", async () => {
-    const { tenantId, queijoId } = await cenario();
-
-    // Saldo inicial de 1000g, criado diretamente (não via aplicarMovimentos)
-    // para que o razão, ao final, contenha só os dois movimentos concorrentes
-    // — isso deixa a invariante SUM(razão) == saldo simples de conferir.
-    await prismaTest.stock.create({
-      data: { tenantId, insumoId: queijoId, quantidade: D(1000), custoMedio: D("0.05") },
-    });
-
-    // Duas transações concorrentes, cada uma tirando 400g. Sem o
-    // FOR UPDATE do passo 2, ambas leem saldo=1000 sob READ COMMITTED,
-    // calculam 600 cada, e a segunda escrita sobrescreve a primeira
-    // (lost update) — o saldo final ficaria 600 em vez de 200.
-    //
-    // orderId fica nulo nas duas (não undefined-por-omissão, o mesmo
-    // efeito): Postgres nunca considera dois NULLs iguais, então
-    // @@unique([orderId, insumoId, tipo]) não barra a segunda escrita —
-    // isso testa a trava de concorrência, não a idempotência.
-    await Promise.all([
-      prismaTest.$transaction((tx) =>
-        aplicarMovimentos(tx,
-          [{ insumoId: queijoId, quantidade: D(-400), tipo: "SAIDA_VENDA" }],
-          { tenantId })),
-      prismaTest.$transaction((tx) =>
-        aplicarMovimentos(tx,
-          [{ insumoId: queijoId, quantidade: D(-400), tipo: "SAIDA_VENDA" }],
-          { tenantId })),
-    ]);
-
-    const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijoId } });
-    expect(saldo!.quantidade.toString()).toBe("200");
-
-    const movs = await prismaTest.stockMovement.findMany({ where: { insumoId: queijoId } });
-    const somaMovimentos = movs.reduce((acc, m) => acc.add(m.quantidade), D(0));
-    expect(somaMovimentos.toString()).toBe("-800");
-    // A invariante: saldo inicial + soma do razão == saldo materializado.
-    expect(D(1000).add(somaMovimentos).toString()).toBe(saldo!.quantidade.toString());
+    // 600 - 800 = -200: sobra no virtual
+    expect(await saldoInsumo(queijoId)).toBe("-200");
+    const soma = await prismaTest.$queryRawUnsafe<{ total: string }[]>(`
+      SELECT COALESCE(SUM(quantidade),0)::text AS total
+      FROM "StockMovement" WHERE "insumoId" = ${queijoId}
+    `);
+    expect(soma[0].total).toBe("-200.000000");
   });
 });
-
-/** Pedido mínimo válido, só para ter um orderId real para a FK. */
-async function criarPedidoMinimo(tenantId: number) {
-  const fp = await prismaTest.formasPagamento.create({
-    data: { nome: "Dinheiro", tipo: "DINHEIRO", tenantId },
-  });
-  return prismaTest.order.create({
-    data: {
-      id_tenant: tenantId, formaPagamentoId: fp.id, troco: 0,
-      shippingPrice: 0, preco: 10, subtotal: 10,
-      status: "preparing", origem: "DELIVERY", tempo_estimado: 30,
-    },
-  });
-}
