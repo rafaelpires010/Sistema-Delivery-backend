@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { Prisma } from "@prisma/client";
 import { prismaTest, limparEstoque } from "../test/db";
+import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
 import {
   calcularAjuste,
   quantidadeDaEntrada,
@@ -38,6 +39,33 @@ async function montarTenant(slug: string) {
 async function montarInsumo(tenantId: number, nome: string) {
   return prismaTest.insumo.create({
     data: { tenantId, nome, unidadeBase: "g" },
+  });
+}
+
+/**
+ * Dá saldo a um insumo criando o LOTE real (fonte de verdade, desde a
+ * Task 1) e o agregado `Stock` correspondente — os dois precisam existir
+ * de forma consistente porque `registrarAjuste` ainda lê `Stock.quantidade`
+ * sob FOR UPDATE, enquanto o custo vigente e o FEFO vêm de `StockLote`.
+ */
+async function darSaldo(
+  tenantId: number,
+  insumoId: number,
+  quantidade: Prisma.Decimal,
+  custoUnitario: Prisma.Decimal
+) {
+  await prismaTest.stockLote.create({
+    data: {
+      tenantId,
+      insumoId,
+      quantidadeInicial: quantidade,
+      quantidade,
+      custoUnitario,
+      semOrigem: false,
+    },
+  });
+  await prismaTest.stock.create({
+    data: { tenantId, insumoId, quantidade },
   });
 }
 
@@ -100,7 +128,12 @@ describe("movimentoController (integração)", () => {
 
       const saldo = await prismaTest.stock.findUnique({ where: { insumoId: queijo.id } });
       expect(saldo!.quantidade.toString()).toBe("20000");
-      expect(saldo!.custoMedio.toString()).toBe("0.021");
+
+      const lote = await prismaTest.stockLote.findFirstOrThrow({
+        where: { insumoId: queijo.id, semOrigem: false },
+      });
+      expect(lote.quantidade.toString()).toBe("20000");
+      expect(lote.custoUnitario.toFixed(3)).toBe("0.021");
 
       const mov = await prismaTest.stockMovement.findFirstOrThrow({
         where: { insumoId: queijo.id },
@@ -181,6 +214,55 @@ describe("movimentoController (integração)", () => {
       expect(res.statusCode).toBe(400);
       expect(res.body.error).toBe("custoTotal inválido.");
     });
+
+    it("entrada com validade cria lote com a data", async () => {
+      const t = await montarTenant("test-mov-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: {
+          insumoId: queijo.id,
+          quantidade: "2",
+          fatorConversao: "10000",
+          custoTotal: "420.00",
+          validade: "2026-09-15",
+        },
+      };
+      const res = mockRes();
+      await registrarEntrada(req, res);
+
+      expect(res.statusCode).toBe(201);
+      const lote = await prismaTest.stockLote.findFirstOrThrow({
+        where: { insumoId: queijo.id, semOrigem: false },
+      });
+      expect(lote.quantidade.toString()).toBe("20000");
+      expect(lote.custoUnitario.toFixed(3)).toBe("0.021");
+      expect(lote.validade?.toISOString().slice(0, 10)).toBe("2026-09-15");
+    });
+
+    it("entrada com validade invalida devolve 400, nao 500", async () => {
+      const t = await montarTenant("test-mov-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: {
+          insumoId: queijo.id,
+          quantidade: "1",
+          fatorConversao: "1",
+          custoTotal: "10.00",
+          validade: "isto-nao-e-data",
+        },
+      };
+      const res = mockRes();
+      await registrarEntrada(req, res);
+
+      // Data malformada é erro do cliente. Deixar o Date inválido chegar no
+      // Prisma produziria 500 e mensagem inútil.
+      expect(res.statusCode).toBe(400);
+      expect(await prismaTest.stockLote.count({ where: { insumoId: queijo.id } })).toBe(0);
+    });
   });
 
   describe("registrarPerda", () => {
@@ -217,9 +299,7 @@ describe("movimentoController (integração)", () => {
     it("grava quantidade NEGATIVA e reduz o saldo, guardando o motivo", async () => {
       const t = await montarTenant("test-mov-t1");
       const queijo = await montarInsumo(t.id, "Queijo");
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: queijo.id, quantidade: D(1000), custoMedio: D("0.05") },
-      });
+      await darSaldo(t.id, queijo.id, D(1000), D("0.05"));
 
       const req: any = {
         params: { tenantSlug: t.slug },
@@ -253,6 +333,62 @@ describe("movimentoController (integração)", () => {
       expect(res.statusCode).toBe(404);
       expect(res.body.error).toBe("Insumo não encontrado.");
     });
+
+    it("perda consome o lote que vence primeiro", async () => {
+      const t = await montarTenant("test-mov-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+
+      // lote que vence DEPOIS, criado primeiro
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(
+          tx,
+          [
+            {
+              insumoId: queijo.id,
+              quantidade: D(300),
+              tipo: "ENTRADA_COMPRA",
+              custoUnitario: D("0.10"),
+              validade: new Date("2026-12-01"),
+            },
+          ],
+          { tenantId: t.id }
+        )
+      );
+      // lote que vence ANTES
+      await prismaTest.$transaction((tx) =>
+        aplicarMovimentos(
+          tx,
+          [
+            {
+              insumoId: queijo.id,
+              quantidade: D(200),
+              tipo: "ENTRADA_COMPRA",
+              custoUnitario: D("0.20"),
+              validade: new Date("2026-09-01"),
+            },
+          ],
+          { tenantId: t.id }
+        )
+      );
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: queijo.id, quantidade: "50", motivo: "queimou" },
+      };
+      const res = mockRes();
+      await registrarPerda(req, res);
+
+      expect(res.statusCode).toBe(201);
+      const perda = await prismaTest.stockMovement.findFirstOrThrow({
+        where: { insumoId: queijo.id, tipo: "PERDA" },
+      });
+      const loteQueVenceAntes = await prismaTest.stockLote.findFirstOrThrow({
+        where: { insumoId: queijo.id, validade: new Date("2026-09-01") },
+      });
+      // o que estraga é o mais velho: a perda sai do lote que vence antes
+      expect(perda.loteId).toBe(loteQueVenceAntes.id);
+      expect(loteQueVenceAntes.quantidade.toString()).toBe("150");
+    });
   });
 
   describe("registrarAjuste", () => {
@@ -274,9 +410,7 @@ describe("movimentoController (integração)", () => {
     it("grava a DIFERENÇA, não o total contado (sistema=1000, contagem=850 => -150)", async () => {
       const t = await montarTenant("test-mov-t1");
       const queijo = await montarInsumo(t.id, "Queijo");
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: queijo.id, quantidade: D(1000), custoMedio: D("0.05") },
-      });
+      await darSaldo(t.id, queijo.id, D(1000), D("0.05"));
 
       const req: any = {
         params: { tenantSlug: t.slug },
@@ -301,9 +435,7 @@ describe("movimentoController (integração)", () => {
     it("contagem MAIOR que o sistema grava diferença positiva e exige custoUnitario válido", async () => {
       const t = await montarTenant("test-mov-t1");
       const queijo = await montarInsumo(t.id, "Queijo");
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: queijo.id, quantidade: D(1000), custoMedio: D("0.05") },
-      });
+      await darSaldo(t.id, queijo.id, D(1000), D("0.05"));
 
       const req: any = {
         params: { tenantSlug: t.slug },
@@ -325,9 +457,7 @@ describe("movimentoController (integração)", () => {
     it("quando a contagem bate com o sistema, não grava movimento nenhum", async () => {
       const t = await montarTenant("test-mov-t1");
       const queijo = await montarInsumo(t.id, "Queijo");
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: queijo.id, quantidade: D(1000), custoMedio: D("0.05") },
-      });
+      await darSaldo(t.id, queijo.id, D(1000), D("0.05"));
 
       const req: any = {
         params: { tenantSlug: t.slug },
@@ -346,7 +476,7 @@ describe("movimentoController (integração)", () => {
     it("insumo sem saldo prévio é tratado como saldo zero", async () => {
       const t = await montarTenant("test-mov-t1");
       const queijo = await montarInsumo(t.id, "Queijo");
-      // nenhum Stock criado
+      // nenhum Stock/StockLote criado
 
       const req: any = {
         params: { tenantSlug: t.slug },
@@ -358,6 +488,26 @@ describe("movimentoController (integração)", () => {
       expect(res.statusCode).toBe(201);
       expect(res.body.diferenca).toBe("300");
     });
+
+    it("ajuste positivo vai ao lote virtual", async () => {
+      const t = await montarTenant("test-mov-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+
+      const req: any = {
+        params: { tenantSlug: t.slug },
+        body: { insumoId: queijo.id, quantidadeContada: "500", motivo: "contagem mensal" },
+      };
+      const res = mockRes();
+      await registrarAjuste(req, res);
+
+      expect(res.statusCode).toBe(201);
+      const virtual = await prismaTest.stockLote.findFirstOrThrow({
+        where: { insumoId: queijo.id, semOrigem: true },
+      });
+      // ajuste positivo cria estoque sem procedência nem validade conhecida
+      expect(virtual.quantidade.toString()).toBe("500");
+      expect(virtual.validade).toBeNull();
+    });
   });
 
   describe("registrarProducao", () => {
@@ -367,13 +517,10 @@ describe("movimentoController (integração)", () => {
       const farinha = await montarInsumo(t.id, "Farinha");
       const fermento = await montarInsumo(t.id, "Fermento");
 
-      // Estoque inicial dos insumos consumidos, com custo médio conhecido.
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: farinha.id, quantidade: D(10000), custoMedio: D("0.01") },
-      });
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: fermento.id, quantidade: D(1000), custoMedio: D("0.10") },
-      });
+      // Estoque inicial dos insumos consumidos, com custo médio conhecido
+      // (agora vindo de um lote real, não mais de Stock.custoMedio).
+      await darSaldo(t.id, farinha.id, D(10000), D("0.01"));
+      await darSaldo(t.id, fermento.id, D(1000), D("0.10"));
 
       // Ficha do Pão pronto: rende 10 unidades, consumindo 1000g de farinha
       // e 50g de fermento por execução.
@@ -439,8 +586,10 @@ describe("movimentoController (integração)", () => {
       // custo = (1000g * 0.01 + 50g * 0.10) / 10 = (10 + 5) / 10 = 1.5
       expect(res.body.custoUnitario).toBe("1.5");
 
-      const saldoPao = await prismaTest.stock.findUnique({ where: { insumoId: paoPronto.id } });
-      expect(saldoPao!.custoMedio.toString()).toBe("1.5");
+      const lotePao = await prismaTest.stockLote.findFirstOrThrow({
+        where: { insumoId: paoPronto.id, semOrigem: false },
+      });
+      expect(lotePao.custoUnitario.toString()).toBe("1.5");
     });
 
     it("execucoes multiplica consumo e produção proporcionalmente", async () => {
@@ -501,16 +650,16 @@ describe("movimentoController (integração)", () => {
       // ascendente de insumoId, então farinhaBoa é aplicada (sem erro,
       // ainda não commitada) ANTES de fermentoRuim estourar a coluna
       // Decimal(18,6) do razão (12 dígitos inteiros no máximo).
+      //
+      // Consumo FEFO (Task 3) grava por LOTE, não a demanda total de uma
+      // vez: o que precisa estourar é a SOBRA que vai para o lote virtual
+      // depois de esgotar o lote real (1.000.000), não a demanda bruta.
       const farinhaBoa = await montarInsumo(t.id, "Farinha boa");
       const fermentoRuim = await montarInsumo(t.id, "Fermento estourado");
       const paoPronto = await montarInsumo(t.id, "Pão pronto");
 
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: farinhaBoa.id, quantidade: D(1000000), custoMedio: D("0.01") },
-      });
-      await prismaTest.stock.create({
-        data: { tenantId: t.id, insumoId: fermentoRuim.id, quantidade: D(1000000), custoMedio: D("0.10") },
-      });
+      await darSaldo(t.id, farinhaBoa.id, D(1000000), D("0.01"));
+      await darSaldo(t.id, fermentoRuim.id, D(1000000), D("0.10"));
 
       await prismaTest.fichaTecnica.create({
         data: {
@@ -519,11 +668,15 @@ describe("movimentoController (integração)", () => {
           rendimento: D(1),
           itens: {
             create: [
+              // farinhaBoa: demanda = 1 * 1e8 = 1e8; sobra sobre o lote real
+              // (1.000.000) = 99.000.000 — 8 dígitos, cabe folgado.
               { insumoId: farinhaBoa.id, quantidade: D("1") },
-              // 10000 * execucoes(1e8) = 1e12 (13 dígitos): estoura o
-              // Decimal(18,6) do razão (máx. 12 dígitos inteiros) de forma
-              // determinística, um erro genuíno do Postgres, não um mock.
-              { insumoId: fermentoRuim.id, quantidade: D("10000") },
+              // fermentoRuim: demanda = 20000 * 1e8 = 2e12; sobra sobre o
+              // lote real (1.000.000) = 1.999.999.000.000 — 13 dígitos:
+              // estoura o Decimal(18,6) do razão (máx. 12 dígitos inteiros)
+              // de forma determinística, um erro genuíno do Postgres, não
+              // um mock.
+              { insumoId: fermentoRuim.id, quantidade: D("20000") },
             ],
           },
         },

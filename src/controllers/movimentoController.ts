@@ -22,6 +22,19 @@ function parseId(valor: unknown): number | null {
   return Number.isInteger(n) ? n : null;
 }
 
+/**
+ * `validade` é opcional (ISO `YYYY-MM-DD`). Ausente/`null` vira `null`.
+ * Presente e não parseável é erro do CLIENTE (400) — deixar um `Date`
+ * inválido chegar no Prisma produziria 500 com mensagem inútil.
+ */
+function parseValidade(valor: unknown): { ok: true; value: Date | null } | { ok: false } {
+  if (valor === undefined || valor === null) return { ok: true, value: null };
+  if (typeof valor !== "string") return { ok: false };
+  const data = new Date(valor);
+  if (Number.isNaN(data.getTime())) return { ok: false };
+  return { ok: true, value: data };
+}
+
 async function tenantPorSlug(slug: string) {
   return prisma.tenant.findUnique({ where: { slug } });
 }
@@ -44,6 +57,25 @@ export function calcularAjuste(
   quantidadeContada: Prisma.Decimal
 ): Prisma.Decimal {
   return quantidadeContada.sub(saldoSistema);
+}
+
+/**
+ * Média ponderada de custo sobre lotes já carregados em memória. Postgres
+ * recusa `FOR UPDATE` combinado com função de agregação na mesma SELECT
+ * ("FOR UPDATE is not allowed with aggregate functions") — por isso quem
+ * chama esta função trava as linhas cruas primeiro (SELECT ... FOR UPDATE
+ * sem agregado) e agrega aqui, em memória.
+ */
+function mediaPonderada(
+  lotes: { quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]
+): Prisma.Decimal {
+  let somaQtd = new Prisma.Decimal(0);
+  let somaValor = new Prisma.Decimal(0);
+  for (const lote of lotes) {
+    somaQtd = somaQtd.add(lote.quantidade);
+    somaValor = somaValor.add(lote.quantidade.mul(lote.custoUnitario));
+  }
+  return somaQtd.greaterThan(0) ? somaValor.div(somaQtd) : new Prisma.Decimal(0);
 }
 
 type Contexto =
@@ -69,11 +101,12 @@ async function contexto(
 export const registrarEntrada = async (req: Request, res: Response) => {
   try {
     const { tenantSlug } = req.params;
-    const { insumoId, quantidade, fatorConversao, custoTotal } = req.body as {
+    const { insumoId, quantidade, fatorConversao, custoTotal, validade } = req.body as {
       insumoId?: unknown;
       quantidade?: unknown;
       fatorConversao?: unknown;
       custoTotal?: unknown;
+      validade?: unknown;
     };
 
     const qtdEmbalagem = parseDecimal(quantidade);
@@ -91,6 +124,11 @@ export const registrarEntrada = async (req: Request, res: Response) => {
       return res.status(400).json({ error: "custoTotal inválido." });
     }
 
+    const validadeParsed = parseValidade(validade);
+    if (!validadeParsed.ok) {
+      return res.status(400).json({ error: "validade inválida. Use o formato YYYY-MM-DD." });
+    }
+
     const ctx = await contexto(tenantSlug, parseId(insumoId));
     if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
 
@@ -106,6 +144,7 @@ export const registrarEntrada = async (req: Request, res: Response) => {
             quantidade: qtd,
             tipo: "ENTRADA_COMPRA",
             custoUnitario,
+            validade: validadeParsed.value,
           },
         ],
         { tenantId: ctx.tenant.id }
@@ -192,19 +231,28 @@ export const registrarAjuste = async (req: Request, res: Response) => {
     // dentro é redundante mas inofensivo — a transação já detém a trava.
     const resultado = await prisma.$transaction(
       async (tx) => {
-        const [linha] = await tx.$queryRaw<
-          { quantidade: Prisma.Decimal; custoMedio: Prisma.Decimal }[]
-        >`
-          SELECT quantidade, "custoMedio" FROM "Stock"
+        const [linha] = await tx.$queryRaw<{ quantidade: Prisma.Decimal }[]>`
+          SELECT quantidade FROM "Stock"
           WHERE "insumoId" = ${ctx.insumo.id}
           FOR UPDATE
         `;
         // Stock pode ainda não existir (ajuste sem saldo prévio): trata como
         // saldo zero, sem falhar — não há linha física para travar aqui.
         const saldoSistema = linha ? new Prisma.Decimal(linha.quantidade) : new Prisma.Decimal(0);
-        const custoMedioAtual = linha
-          ? new Prisma.Decimal(linha.custoMedio)
-          : new Prisma.Decimal(0);
+
+        // Stock.custoMedio não existe mais (Task 1): o custo vigente agora é
+        // a média ponderada dos LOTES de quantidade positiva, travados aqui
+        // sem agregado (ver mediaPonderada) e agregados em memória.
+        const lotesPositivos = await tx.$queryRaw<
+          { quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]
+        >`
+          SELECT quantidade, "custoUnitario"
+          FROM "StockLote"
+          WHERE "insumoId" = ${ctx.insumo.id} AND quantidade > 0
+          FOR UPDATE
+        `;
+        const custoMedioAtual = mediaPonderada(lotesPositivos);
+
         const diferenca = calcularAjuste(saldoSistema, contada);
 
         if (diferenca.isZero()) {
@@ -245,11 +293,15 @@ export const registrarAjuste = async (req: Request, res: Response) => {
 /**
  * Custo unitário do produzido = custo dos insumos consumidos / rendimento total.
  *
+ * Stock.custoMedio não existe mais (Task 1): o custo de cada insumo consumido
+ * agora vem dos LOTES que o FEFO consumiria — a média ponderada dos lotes de
+ * quantidade positiva é a aproximação correta e simples.
+ *
  * FIX ROUND 1: precisa rodar DENTRO da mesma transação que vai gravar o
- * consumo e a entrada, lendo o custoMedio sob "FOR UPDATE" — a mesma razão
- * do ajuste de inventário (ver registrarAjuste). Ler fora da transação
- * cozinharia um custoMedio que um movimento concorrente já pode ter mudado
- * até o commit, silenciosamente.
+ * consumo e a entrada, lendo os lotes sob "FOR UPDATE" — a mesma razão do
+ * ajuste de inventário (ver registrarAjuste). Ler fora da transação
+ * cozinharia um custo que um movimento concorrente já pode ter mudado até o
+ * commit, silenciosamente.
  *
  * FIX ROUND 2: a trava aqui precisa cobrir o MESMO conjunto de insumos, na
  * MESMA ordem, que aplicarMovimentos vai travar logo em seguida — consumidos
@@ -266,34 +318,34 @@ export const registrarAjuste = async (req: Request, res: Response) => {
  */
 async function custoDaProducao(
   tx: Prisma.TransactionClient,
-  tenantId: number,
   itens: { insumoId: number; quantidade: Prisma.Decimal }[],
-  insumoProduzidoId: number,
   vezes: Prisma.Decimal,
-  rendimento: Prisma.Decimal
+  rendimento: Prisma.Decimal,
+  insumoProduzidoId: number
 ): Promise<Prisma.Decimal> {
-  // Ordem ascendente por insumoId sobre o conjunto COMPLETO (consumidos +
-  // produzido) — mesma convenção e mesmo conjunto que aplicarMovimentos usa
-  // logo depois, para que a sequência de aquisição de travas seja idêntica.
+  // Trava o conjunto COMPLETO (consumidos + produzido) em ordem crescente,
+  // igualando a ordem que aplicarMovimentos usa depois. Sem isto, a ordem de
+  // aquisicao difere e abre deadlock (ver docstring acima).
   const ids = [...new Set([...itens.map((i) => i.insumoId), insumoProduzidoId])].sort(
     (a, b) => a - b
   );
 
-  const custoPorInsumo = new Map<number, Prisma.Decimal>();
-  for (const id of ids) {
-    const [linha] = await tx.$queryRaw<{ custoMedio: Prisma.Decimal }[]>`
-      SELECT "custoMedio" FROM "Stock"
-      WHERE "insumoId" = ${id} AND "tenantId" = ${tenantId}
+  let total = new Prisma.Decimal(0);
+  for (const insumoId of ids) {
+    // FOR UPDATE não aceita função de agregação na mesma SELECT (Postgres
+    // recusa com "FOR UPDATE is not allowed with aggregate functions"):
+    // trava as linhas cruas aqui e agrega em memória via mediaPonderada.
+    const lotesPositivos = await tx.$queryRaw<
+      { quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]
+    >`
+      SELECT quantidade, "custoUnitario"
+      FROM "StockLote"
+      WHERE "insumoId" = ${insumoId} AND quantidade > 0
       FOR UPDATE
     `;
-    // Insumo sem Stock ainda (nunca teve entrada): custo zero, sem falhar.
-    custoPorInsumo.set(id, linha ? new Prisma.Decimal(linha.custoMedio) : new Prisma.Decimal(0));
-  }
-
-  let total = new Prisma.Decimal(0);
-  for (const i of itens) {
-    const custo = custoPorInsumo.get(i.insumoId) ?? new Prisma.Decimal(0);
-    total = total.add(i.quantidade.mul(vezes).mul(custo));
+    const item = itens.find((i) => i.insumoId === insumoId);
+    if (!item) continue; // o produzido entra só para travar
+    total = total.add(item.quantidade.mul(vezes).mul(mediaPonderada(lotesPositivos)));
   }
 
   const rendimentoTotal = rendimento.mul(vezes);
@@ -341,11 +393,10 @@ export const registrarProducao = async (req: Request, res: Response) => {
       async (tx) => {
         const custoUnitario = await custoDaProducao(
           tx,
-          ctx.tenant.id,
           ficha.itens,
-          ctx.insumo.id,
           vezes,
-          ficha.rendimento
+          ficha.rendimento,
+          ctx.insumo.id
         );
 
         const consumos = ficha.itens.map((i) => ({
