@@ -1,8 +1,9 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 
-/** As três queries rodam tanto soltas quanto dentro de uma transação
- * (reconciliar usa a segunda forma, para ler uma foto consistente). */
+/** Hoje as três queries só são chamadas dentro da transação de
+ * `reconciliar`; o tipo aceita as duas formas para não amarrar um
+ * futuro chamador solto a abrir transação só para ler. */
 type Client = PrismaClient | Prisma.TransactionClient;
 
 /**
@@ -158,7 +159,15 @@ export async function reconciliar(tenantId: number): Promise<Divergencia[]> {
       QUERY_INSUMO(tx, tenantId),
       QUERY_RAZAO(tx, tenantId),
     ]),
-    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }
+    // O timeout padrão de transação interativa do Prisma é 5s. Três
+    // FULL OUTER JOIN com agregação em um tenant grande passam disso, e
+    // o estouro chega ao chamador como P2028 (500) em vez de um
+    // relatório de saúde. 30s é folga para o pior caso desta rota, que é
+    // administrativa e não fica no caminho do pedido.
+    {
+      isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+      timeout: 30000,
+    }
   );
 
   const linhas = [...lote, ...insumo, ...razao];

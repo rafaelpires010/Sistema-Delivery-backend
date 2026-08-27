@@ -93,7 +93,12 @@ describe("as tres invariantes", () => {
       where: { insumoId }, data: { quantidade: D(777) },
     });
     const divs = await reconciliar(tenantId);
-    expect(divs.some((d) => d.nivel === "INSUMO" && d.insumoId === insumoId)).toBe(true);
+    const insumo = divs.find((d) => d.nivel === "INSUMO" && d.insumoId === insumoId);
+    expect(insumo).toBeDefined();
+    // Checar os VALORES, nao so o nivel: uma query com GROUP BY errado
+    // ainda emitiria uma linha INSUMO para este insumo, com razao errada.
+    expect(insumo!.saldo).toBe("777");  // o que o Stock diz
+    expect(insumo!.razao).toBe("1000"); // o que a soma dos lotes diz
   });
 
   it("detecta LOTE APAGADO — a cegueira que o FULL OUTER JOIN corrige", async () => {
