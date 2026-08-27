@@ -105,7 +105,19 @@ const QUERY_INSUMO = (db: Client, tenantId: number) => db.$queryRaw<LinhaDiverge
  * SUM(movimentos COM loteId do insumo). Isso só é igual a SUM(TODOS os
  * movimentos do insumo) SE E SOMENTE SE
  *   SUM(quantidadeInicial) == SUM(movimentos COM loteId NULO)
- * — e nada além desta query verifica essa igualdade. Ela é história: a
+ * — e nada além desta query verifica essa igualdade.
+ *
+ * ATENÇÃO ao depurar uma divergência RAZAO: quantidadeInicial NÃO é um
+ * artefato congelado da migração. Ela nasceu assim, mas hoje também é
+ * escrita em tempo de execução: aplicarReversaoSemLote() incrementa
+ * quantidadeInicial do lote virtual junto com quantidade, porque o
+ * movimento que ela grava carrega loteId NULO de propósito (reversão de
+ * venda da era pré-lote). Os dois lados desta igualdade sobem juntos, e é
+ * isso que a mantém fechada. Seu significado exato hoje é "saldo cuja
+ * procedência não cabe num loteId de StockMovement" — o que inclui a
+ * história migrada E essas reversões.
+ *
+ * A origem: a
  * migração que introduziu lote (20260827115615_estoque_lote) deu a cada
  * lote migrado quantidadeInicial = Stock.quantidade da era pré-lote,
  * exatamente porque os movimentos antigos não podiam ser backfilled com

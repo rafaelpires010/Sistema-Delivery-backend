@@ -290,7 +290,9 @@ async function aplicarReversaoSemLote(
  * saldo positivo (de um ajuste anterior), ele participa do FEFO como
  * qualquer lote e PODE também receber a sobra sem cobertura no mesmo
  * movimento - duas linhas de StockMovement para o mesmo loteId sob o
- * mesmo orderId+tipo violariam @@unique([orderId, insumoId, tipo, loteId]).
+ * mesmo orderId+tipo violariam o índice stock_movement_pedido_unico
+ * (migration 20260827130000; substituiu o @@unique do Prisma de mesmas
+ * colunas, que esta onda dropou por não suportar NULLS NOT DISTINCT).
  * Por isso emite no máximo UM movimento por lote ao final, com o delta
  * total.
  */

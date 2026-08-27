@@ -44,7 +44,7 @@ async function montarInsumo(tenantId: number, nome: string) {
 
 /**
  * Dá saldo a um insumo criando o LOTE real (fonte de verdade, desde a
- * Task 1) e o agregado `Stock` correspondente — os dois precisam existir
+ * do schema de lote) e o agregado `Stock` correspondente — os dois precisam existir
  * de forma consistente porque `registrarAjuste` ainda lê `Stock.quantidade`
  * sob FOR UPDATE, enquanto o custo vigente e o FEFO vêm de `StockLote`.
  */
@@ -685,7 +685,7 @@ describe("movimentoController (integração)", () => {
       // ainda não commitada) ANTES de fermentoRuim estourar a coluna
       // Decimal(18,6) do razão (12 dígitos inteiros no máximo).
       //
-      // Consumo FEFO (Task 3) grava por LOTE, não a demanda total de uma
+      // O consumo FEFO grava por LOTE, não a demanda total de uma
       // vez: o que precisa estourar é a SOBRA que vai para o lote virtual
       // depois de esgotar o lote real (1.000.000), não a demanda bruta.
       const farinhaBoa = await montarInsumo(t.id, "Farinha boa");
@@ -991,7 +991,7 @@ describe("movimentoController (integração)", () => {
     });
 
     it("expoe o lote de cada movimento, real e virtual", async () => {
-      // Regressao encontrada na verificacao ponta a ponta (Task 8): a
+      // Regressao encontrada dirigindo a API de verdade, nao em teste: a
       // resposta omitia loteId, e conferir QUAL lote uma saida consumiu
       // exigia abrir o Postgres na mao — justamente a garantia que esta
       // reescrita existe para dar. Nenhum teste afirmava o campo, por

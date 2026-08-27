@@ -692,6 +692,25 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     res.status(200).json(updatedOrder);
   } catch (error) {
     console.error("Erro ao atualizar o status do pedido:", error);
+
+    // O estorno e idempotente POR CONSTRAINT (stock_movement_pedido_unico),
+    // nao por checagem previa. Recusar o segundo estorno e o comportamento
+    // certo — credita-lo de novo inflaria o estoque em silencio, com as
+    // tres invariantes ainda fechando. Mas a transacao inteira aborta
+    // junto, entao a mudanca de status some tambem; sem esta traducao o
+    // operador via so "Erro ao atualizar o status" e o pedido ficava
+    // impossivel de cancelar pelo painel, sem explicacao nenhuma.
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
+    ) {
+      return res.status(409).json({
+        error:
+          "Este pedido já teve o estoque estornado. O status não foi " +
+          "alterado de novo para não creditar o estoque em duplicidade.",
+      });
+    }
+
     res
       .status(500)
       .json({ error: "Erro ao atualizar o status do pedido", details: error });

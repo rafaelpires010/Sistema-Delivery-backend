@@ -23,11 +23,38 @@
 -- MESMA venda pré-lote (ou uma reversão nova contra uma reversão
 -- pré-migração já existente, também loteId NULL) colidem.
 --
--- CREATE UNIQUE INDEX falha em qualquer banco que já contenha a corrupção
--- (duas linhas ESTORNO_CANCELAMENTO para o mesmo orderId+insumoId com
--- loteId NULL ou colidindo sob esta regra) - isso é o comportamento
--- CORRETO: o dado já está errado e precisa de um humano, não de uma
--- migration que finge que está tudo bem. Se este CREATE falhar com
+-- ATENÇÃO — O QUE UM APPLY LIMPO PROVA, E O QUE NÃO PROVA.
+-- Um CREATE UNIQUE INDEX bem-sucedido NÃO significa "este banco não tem
+-- crédito duplo". Ele pega apenas as duplicatas que COLIDEM sob esta
+-- regra: NULL com NULL, e concreto com concreto. NULL nunca colide com um
+-- valor concreto. Existe uma forma de corrupção que passa batido:
+--
+--   uma SAIDA_VENDA pré-lote (loteId NULL) cujo pedido foi cancelado
+--   DEPOIS da migração de lote e ANTES desta. Aquele código intermediário
+--   fazia "loteId: v.loteId ?? undefined", o positivo caía em
+--   aplicarEmLote(virtualId) e gravava o ESTORNO_CANCELAMENTO com um
+--   loteId CONCRETO. Cancelar de novo no código corrigido grava um
+--   segundo estorno com loteId NULL, que não colide com aquele — e credita
+--   o estoque outra vez, com as três invariantes continuando a fechar.
+--
+-- Essa janela só existe em banco que rodou 20260827115615 sem esta
+-- migration; as duas viajam juntas na mesma branch, então em produção ela
+-- é vazia. Em DEV pode não ser. Antes de aplicar num banco que já tem a
+-- migração de lote, rode o detector e confira que volta vazio:
+--
+--   SELECT "orderId","insumoId",
+--          COUNT(*) FILTER (WHERE tipo='SAIDA_VENDA')          AS vendas,
+--          COUNT(*) FILTER (WHERE tipo='ESTORNO_CANCELAMENTO') AS estornos
+--   FROM "StockMovement" WHERE "orderId" IS NOT NULL
+--   GROUP BY 1,2
+--   HAVING COUNT(*) FILTER (WHERE tipo='ESTORNO_CANCELAMENTO')
+--        > COUNT(*) FILTER (WHERE tipo='SAIDA_VENDA');
+--
+-- CREATE UNIQUE INDEX falha no banco que contenha a corrupção COLIDENTE
+-- (duas linhas ESTORNO_CANCELAMENTO para o mesmo orderId+insumoId, ambas
+-- com loteId NULL, ou ambas com o mesmo loteId concreto) - isso é o
+-- comportamento CORRETO: o dado já está errado e precisa de um humano, não
+-- de uma migration que finge que está tudo bem. Se este CREATE falhar com
 -- "duplicate key value violates unique constraint" em "duplicate key
 -- value violates unique constraint stock_movement_pedido_unico", investigue
 -- ANTES de tentar rodar de novo:
