@@ -55,8 +55,23 @@ const CRIA_LOTE: TipoMovimento[] = ["ENTRADA_COMPRA", "PRODUCAO_ENTRADA"];
  * ordem crescente de id sozinha não bastaria: sem o prefixo do virtual, o
  * caminho 1 (loteId explícito) travaria só o lote alvo, e duas transações
  * de estorno em lotes diferentes do mesmo insumo poderiam se cruzar (A
- * trava o lote 5 e quer o 9, B trava o 9 e quer o 5 - deadlock). Travar
- * TODOS os lotes upfront, sempre na mesma sequência, elimina isso.
+ * trava o lote 5 e quer o 9, B trava o 9 e quer o 5 - deadlock).
+ *
+ * ISSO SÓ VALE PARA QUEM PASSA POR travarLotesDoInsumo(). A função é
+ * exportada exatamente para ser a ÚNICA forma correta de travar os lotes
+ * de um insumo: qualquer código, dentro ou fora deste módulo, que precise
+ * ler/travar StockLote por conta própria DEVE chamá-la em vez de montar
+ * sua própria query. Duas violações já aconteceram em produção, ambas
+ * batendo em 40P01 contra uma venda concorrente no mesmo insumo:
+ *   - travar "Stock" antes dos lotes (a ordem inversa da que
+ *     recalcularAgregado usa - Stock é sempre o ÚLTIMO recurso tocado
+ *     neste módulo, nunca o primeiro);
+ *   - travar só `StockLote ... WHERE quantidade > 0 FOR UPDATE`, pulando o
+ *     lote virtual - que fica em 0 no estado normal e por isso NUNCA
+ *     aparece num filtro `quantidade > 0`, mesmo travarLotesDoInsumo
+ *     travando-o sempre, incondicionalmente, como (a) acima.
+ * Não existe "isso elimina o deadlock" para quem contorna
+ * travarLotesDoInsumo - só para quem chama esta função.
  *
  * A mesma trava fecha, de brinde, o lost-update do agregado: sem ela,
  * duas ENTRADA_COMPRA concorrentes no mesmo insumo cada uma computaria
@@ -118,8 +133,19 @@ async function garantirLoteVirtual(
  * do loop, para TODO movimento, antes de qualquer if que escolha caminho -
  * é isso que torna a sequência de trava idêntica entre transações e fecha
  * o lost-update do agregado (ver docstring acima).
+ *
+ * EXPORTADA de propósito: é a ÚNICA forma correta de travar os lotes de um
+ * insumo. Qualquer chamador fora deste módulo que precise ler/travar
+ * StockLote (para calcular um custo médio, por exemplo) DEVE usar esta
+ * função em vez de montar sua própria SELECT ... FOR UPDATE - ver a
+ * docstring de aplicarMovimentos para o histórico de dois chamadores que
+ * não usaram e deadlockaram contra uma venda concorrente. Chamar de novo
+ * na mesma transação (aplicarMovimentos sempre chama, mesmo que o
+ * chamador já tenha chamado antes) é redundante mas inofensivo - a
+ * transação já detém as travas, então o segundo SELECT ... FOR UPDATE só
+ * confirma o que já era verdade, sem bloquear.
  */
-async function travarLotesDoInsumo(
+export async function travarLotesDoInsumo(
   tx: Prisma.TransactionClient, insumoId: number, tenantId: number
 ): Promise<{ virtualId: number; lotes: LoteConsumivel[] }> {
   const virtualId = await garantirLoteVirtual(tx, insumoId, tenantId);
@@ -206,10 +232,30 @@ async function consumirFefo(
   }
 
   if (restante.greaterThan(0)) {
-    // Sem cobertura: o resto vai ao virtual, com custo indefinido (0).
-    // Acumula no mesmo delta caso o virtual já tenha entrado no loop acima.
+    // Sem cobertura: o resto vai ao virtual, sem custo (0) - não há
+    // procedência para precificar essa fatia. Acumula no mesmo delta caso
+    // o virtual já tenha entrado no loop acima (saldo positivo herdado de
+    // ajuste ou, em lotes legados de migração, com custoUnitario != 0).
+    //
+    // As duas fatias (coberta pelo loop, a custo real; descoberta, a custo
+    // 0) só podem gerar UMA linha de StockMovement para este loteId (ver
+    // docstring da função) - então o custo dessa linha tem que ser a MÉDIA
+    // ponderada das duas fatias, não a fatia descoberta sobrescrevendo a
+    // coberta com 0 liso. Sobrescrever subprecificaria a fatia que teve
+    // procedência real: um virtual legado com custoUnitario = 0,30 cobrindo
+    // metade de uma saída de 100 apareceria a custo 0 no razão inteiro, em
+    // vez de 0,15 (a média correta), e isso é um erro fica gravado para
+    // sempre - o razão é append-only.
+    const custoAnterior = custos.get(virtualId);
+    const coberto = deltas.get(virtualId)?.negated() ?? ZERO; // já positivo
     deltas.set(virtualId, (deltas.get(virtualId) ?? ZERO).sub(restante));
-    custos.set(virtualId, ZERO);
+    if (custoAnterior !== undefined && coberto.greaterThan(0)) {
+      const totalQtd = coberto.add(restante);
+      // descoberto entra a custo 0 na média: só o termo do coberto soma.
+      custos.set(virtualId, coberto.mul(custoAnterior).div(totalQtd));
+    } else {
+      custos.set(virtualId, ZERO);
+    }
   }
 
   // Uma atualização + um movimento por lote, na ordem em que cada lote foi

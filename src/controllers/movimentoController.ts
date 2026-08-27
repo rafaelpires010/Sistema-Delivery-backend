@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
-import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
+import { aplicarMovimentos, travarLotesDoInsumo } from "../services/estoque/aplicarMovimentos";
 
 /** `null` se `valor` não representar um decimal finito válido. */
 function parseDecimal(valor: unknown): Prisma.Decimal | null {
@@ -63,8 +63,15 @@ export function calcularAjuste(
  * Média ponderada de custo sobre lotes já carregados em memória. Postgres
  * recusa `FOR UPDATE` combinado com função de agregação na mesma SELECT
  * ("FOR UPDATE is not allowed with aggregate functions") — por isso quem
- * chama esta função trava as linhas cruas primeiro (SELECT ... FOR UPDATE
- * sem agregado) e agrega aqui, em memória.
+ * chama esta função trava as linhas primeiro, com travarLotesDoInsumo (a
+ * única forma correta — ver aplicarMovimentos.ts), e agrega aqui, em
+ * memória.
+ *
+ * O CHAMADOR é responsável por filtrar a lista antes de passar pra cá:
+ * `lotes.filter(l => !l.semOrigem && l.quantidade.greaterThan(0))`. Esta
+ * função não filtra nada sozinha — se o lote virtual (semOrigem) entrar na
+ * lista, ele pondera o custo com 0 (o custo dele nunca é uma compra real),
+ * puxando a média pra baixo mesmo quando ninguém pagou aquele preço.
  */
 function mediaPonderada(
   lotes: { quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]
@@ -221,37 +228,54 @@ export const registrarAjuste = async (req: Request, res: Response) => {
     const ctx = await contexto(tenantSlug, parseId(insumoId));
     if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
 
-    // FIX ROUND 1: a leitura do saldo PRECISA acontecer dentro da mesma
-    // transação que grava o ajuste, sob "FOR UPDATE" — ler fora e escrever
-    // depois (TOCTOU) deixa invisível um movimento concorrente que mude o
-    // saldo nesse intervalo, e o ajuste para de refletir a contagem física
-    // real (a única coisa que ele promete). Este é o mesmo padrão que
-    // aplicarMovimentos.ts documenta (linhas 34-49) como razão de existir
-    // do FOR UPDATE; o segundo FOR UPDATE que aplicarMovimentos faz por
-    // dentro é redundante mas inofensivo — a transação já detém a trava.
+    // FIX ROUND 1 / CRÍTICO 1: a leitura do saldo PRECISA acontecer dentro
+    // da mesma transação que grava o ajuste — ler fora e escrever depois
+    // (TOCTOU) deixa invisível um movimento concorrente que mude o saldo
+    // nesse intervalo, e o ajuste para de refletir a contagem física real
+    // (a única coisa que ele promete).
+    //
+    // A trava que fecha essa TOCTOU é travarLotesDoInsumo(), NÃO um
+    // `SELECT ... FOR UPDATE` direto em "Stock". Uma versão anterior
+    // travava Stock aqui primeiro e os lotes depois — a ordem inversa da
+    // que aplicarMovimentos (chamado logo abaixo) usa, que trava os lotes
+    // primeiro e só toca Stock por último, em recalcularAgregado. Duas
+    // transações pedindo os mesmos dois recursos em ordens opostas é a
+    // receita clássica de deadlock: um ajuste concorrente com uma venda no
+    // mesmo insumo batia em 40P01 (Postgres "deadlock detected") assim que
+    // as duas travas se cruzavam. Corrigido travando SÓ os lotes aqui, na
+    // mesma ordem que todo o resto do sistema usa, e lendo "Stock" DEPOIS,
+    // sem FOR UPDATE — ver comentário abaixo sobre por que isso continua
+    // seguro contra a TOCTOU.
     const resultado = await prisma.$transaction(
       async (tx) => {
+        // Stock.custoMedio não existe mais (Task 1): o custo vigente agora é
+        // a média ponderada dos LOTES reais de quantidade positiva — travados
+        // aqui via travarLotesDoInsumo (a ÚNICA forma correta, ver
+        // aplicarMovimentos.ts) e agregados em memória (ver mediaPonderada).
+        // O lote virtual entra na trava (sempre entra) mas é excluído da
+        // média: seu custo não é uma compra real e poluiria a média para
+        // baixo (Important da revisão — ver aplicarMovimentos.test.ts).
+        const { lotes } = await travarLotesDoInsumo(tx, ctx.insumo.id, ctx.tenant.id);
+        const lotesPositivos = lotes.filter(
+          (l) => !l.semOrigem && l.quantidade.greaterThan(0)
+        );
+        const custoMedioAtual = mediaPonderada(lotesPositivos);
+
+        // Lê "Stock" SEM FOR UPDATE, e só DEPOIS de já segurar a trava de
+        // TODOS os lotes do insumo acima: enquanto esta transação não
+        // libera essa trava, nenhuma outra transação consegue rodar
+        // aplicarMovimentos neste insumo (todo caminho dele passa por
+        // travarLotesDoInsumo primeiro) — e é aplicarMovimentos, sempre, quem
+        // muda Stock.quantidade (recalcularAgregado). Sem um concorrente
+        // capaz de escrever Stock, a leitura solta abaixo não corre TOCTOU:
+        // o valor não pode mudar sob nós até este commit.
         const [linha] = await tx.$queryRaw<{ quantidade: Prisma.Decimal }[]>`
           SELECT quantidade FROM "Stock"
           WHERE "insumoId" = ${ctx.insumo.id}
-          FOR UPDATE
         `;
         // Stock pode ainda não existir (ajuste sem saldo prévio): trata como
         // saldo zero, sem falhar — não há linha física para travar aqui.
         const saldoSistema = linha ? new Prisma.Decimal(linha.quantidade) : new Prisma.Decimal(0);
-
-        // Stock.custoMedio não existe mais (Task 1): o custo vigente agora é
-        // a média ponderada dos LOTES de quantidade positiva, travados aqui
-        // sem agregado (ver mediaPonderada) e agregados em memória.
-        const lotesPositivos = await tx.$queryRaw<
-          { quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]
-        >`
-          SELECT quantidade, "custoUnitario"
-          FROM "StockLote"
-          WHERE "insumoId" = ${ctx.insumo.id} AND quantidade > 0
-          FOR UPDATE
-        `;
-        const custoMedioAtual = mediaPonderada(lotesPositivos);
 
         const diferenca = calcularAjuste(saldoSistema, contada);
 
@@ -294,14 +318,15 @@ export const registrarAjuste = async (req: Request, res: Response) => {
  * Custo unitário do produzido = custo dos insumos consumidos / rendimento total.
  *
  * Stock.custoMedio não existe mais (Task 1): o custo de cada insumo consumido
- * agora vem dos LOTES que o FEFO consumiria — a média ponderada dos lotes de
- * quantidade positiva é a aproximação correta e simples.
+ * agora vem dos LOTES reais que o FEFO consumiria — a média ponderada dos
+ * lotes de quantidade positiva, SEM o lote virtual (custo sem procedência,
+ * poluiria a média — Important da revisão, ver aplicarMovimentos.test.ts).
  *
  * FIX ROUND 1: precisa rodar DENTRO da mesma transação que vai gravar o
- * consumo e a entrada, lendo os lotes sob "FOR UPDATE" — a mesma razão do
- * ajuste de inventário (ver registrarAjuste). Ler fora da transação
- * cozinharia um custo que um movimento concorrente já pode ter mudado até o
- * commit, silenciosamente.
+ * consumo e a entrada, travando os lotes — a mesma razão do ajuste de
+ * inventário (ver registrarAjuste). Ler fora da transação cozinharia um
+ * custo que um movimento concorrente já pode ter mudado até o commit,
+ * silenciosamente.
  *
  * FIX ROUND 2: a trava aqui precisa cobrir o MESMO conjunto de insumos, na
  * MESMA ordem, que aplicarMovimentos vai travar logo em seguida — consumidos
@@ -313,11 +338,22 @@ export const registrarAjuste = async (req: Request, res: Response) => {
  * P1) travariam em sentidos opostos e deadlockariam. O detectarCiclo da Task
  * 9 barra esse cenário hoje na criação da ficha, mas uma garantia de deadlock
  * não deveria depender de outra camada continuar correta — por isso o
- * produzido entra no mesmo SELECT FOR UPDATE abaixo, mesmo sem precisar do
- * custo dele.
+ * produzido entra no mesmo laço de trava abaixo, mesmo sem precisar do custo
+ * dele.
+ *
+ * CRÍTICO 2 (revisão): a trava por insumo abaixo é travarLotesDoInsumo() —
+ * a única forma correta (ver aplicarMovimentos.ts). Uma versão anterior
+ * usava `SELECT ... FROM "StockLote" WHERE quantidade > 0 FOR UPDATE`
+ * direto, que PULA o lote virtual (ele fica em 0 no estado normal, então
+ * nunca aparece nesse filtro) — mas todo outro caminho do sistema,
+ * inclusive uma venda concorrente no mesmo insumo, trava o virtual
+ * PRIMEIRO. Duas transações travando conjuntos diferentes de recursos no
+ * mesmo insumo é deadlock na certa; foi reproduzido com 40P01 contra uma
+ * venda concorrente, sem "Stock" estar envolvido.
  */
 async function custoDaProducao(
   tx: Prisma.TransactionClient,
+  tenantId: number,
   itens: { insumoId: number; quantidade: Prisma.Decimal }[],
   vezes: Prisma.Decimal,
   rendimento: Prisma.Decimal,
@@ -332,19 +368,12 @@ async function custoDaProducao(
 
   let total = new Prisma.Decimal(0);
   for (const insumoId of ids) {
-    // FOR UPDATE não aceita função de agregação na mesma SELECT (Postgres
-    // recusa com "FOR UPDATE is not allowed with aggregate functions"):
-    // trava as linhas cruas aqui e agrega em memória via mediaPonderada.
-    const lotesPositivos = await tx.$queryRaw<
-      { quantidade: Prisma.Decimal; custoUnitario: Prisma.Decimal }[]
-    >`
-      SELECT quantidade, "custoUnitario"
-      FROM "StockLote"
-      WHERE "insumoId" = ${insumoId} AND quantidade > 0
-      FOR UPDATE
-    `;
+    const { lotes } = await travarLotesDoInsumo(tx, insumoId, tenantId);
     const item = itens.find((i) => i.insumoId === insumoId);
     if (!item) continue; // o produzido entra só para travar
+    const lotesPositivos = lotes.filter(
+      (l) => !l.semOrigem && l.quantidade.greaterThan(0)
+    );
     total = total.add(item.quantidade.mul(vezes).mul(mediaPonderada(lotesPositivos)));
   }
 
@@ -393,6 +422,7 @@ export const registrarProducao = async (req: Request, res: Response) => {
       async (tx) => {
         const custoUnitario = await custoDaProducao(
           tx,
+          ctx.tenant.id,
           ficha.itens,
           vezes,
           ficha.rendimento,
