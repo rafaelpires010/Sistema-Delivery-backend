@@ -16,9 +16,22 @@ import { aplicarMovimentos } from "./aplicarMovimentos";
  * com FEFO, uma venda que atravessa vários lotes grava um SAIDA_VENDA por
  * lote, e o estorno espelha isso, uma linha por lote de origem.
  *
- * Idempotência é garantida pela constraint @@unique([orderId, insumoId,
- * tipo, loteId]) — um segundo estorno lança erro no banco em vez de
- * duplicar o saldo. Não usar check-then-write aqui: é corrida.
+ * Idempotência é garantida pelo índice único parcial
+ * stock_movement_pedido_unico (orderId, insumoId, tipo, loteId — SQL cru,
+ * ver migration 20260827130000_estoque_movimento_pedido_unico_null_seguro)
+ * — um segundo estorno lança erro no banco em vez de duplicar o saldo.
+ * Não usar check-then-write aqui: é corrida.
+ *
+ * Vendas pré-lote (`v.loteId` NULL) são o caso delicado: `loteId: v.loteId`
+ * abaixo passa o `null` ADIANTE (não converte para `undefined`) —
+ * aplicarMovimentos trata `loteId: null` como um caminho próprio
+ * (aplicarReversaoSemLote), que grava a reversão TAMBÉM com loteId NULL,
+ * em vez de ir ao lote virtual como um ajuste comum iria. Isso é o que
+ * faz um segundo estorno da MESMA venda pré-lote — inclusive um segundo
+ * estorno que colide com um estorno pré-migração já existente, gravado
+ * quando lote nem existia — colidir sob NULLS NOT DISTINCT em vez de
+ * passar batido e creditar o estoque duas vezes em silêncio. Ver a
+ * docstring de aplicarReversaoSemLote para o raciocínio completo.
  */
 export async function estornarPedido(
   tx: Prisma.TransactionClient,
@@ -38,11 +51,9 @@ export async function estornarPedido(
       quantidade: v.quantidade.negated(), // saída negativa vira entrada positiva
       tipo: "ESTORNO_CANCELAMENTO" as const,
       custoUnitario: v.custoUnitario,
-      // Devolve ao MESMO lote que foi consumido. Sem isto, o estorno criaria
-      // lote novo ou iria ao virtual, e a rastreabilidade se perderia.
-      // Vendas pré-lote (loteId nulo) caem no caminho de ajuste positivo e
-      // vão ao virtual - não existe lote para devolver.
-      loteId: v.loteId ?? undefined,
+      // Devolve ao MESMO lote que foi consumido (número) ou, se a venda
+      // é pré-lote (null), preserva o null — ver docstring acima.
+      loteId: v.loteId,
     })),
     { tenantId, orderId }
   );

@@ -298,7 +298,7 @@ export const createOrder = async (req: Request, res: Response) => {
     }
 
     // Quantidade de carrinho deve ser positiva: `qt` alimenta o consumo de
-    // estoque (Task 3/5) sem sinal próprio — um `qt` negativo ou zero vindo
+    // estoque sem sinal próprio — um `qt` negativo ou zero vindo
     // do corpo do request viraria uma ENTRADA de estoque a partir de uma
     // venda quando invertido para movimento. Validado antes de qualquer
     // escrita.
@@ -524,8 +524,8 @@ export const createOrder = async (req: Request, res: Response) => {
     const consumo = explodirFicha(itensConsumo, fichas);
 
     // ESCRITAS — tudo ou nada. Timeout explícito de 15s: com a trava de
-    // linha (SELECT ... FOR UPDATE) que aplicarMovimentos usa por insumo
-    // (Task 5), pedidos concorrentes que tocam o mesmo insumo enfileiram
+    // linha (SELECT ... FOR UPDATE) que aplicarMovimentos usa por insumo,
+    // pedidos concorrentes que tocam o mesmo insumo enfileiram
     // e podem facilmente ultrapassar o padrão do Prisma para transação
     // interativa (5s), abortando com P2028.
     const order = await prisma.$transaction(
@@ -654,14 +654,21 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
 
     // A guarda evita o erro de constraint no caso comum do painel
     // reenviar o mesmo status "cancelled". A defesa real contra a
-    // corrida (dois cancelamentos concorrentes) é a constraint
-    // @@unique([orderId, insumoId, tipo]) em StockMovement.
+    // corrida (dois cancelamentos concorrentes) é o índice único parcial
+    // stock_movement_pedido_unico em StockMovement (orderId, insumoId,
+    // tipo, loteId; NULLS NOT DISTINCT; WHERE orderId IS NOT NULL — ver
+    // migration 20260827130000_estoque_movimento_pedido_unico_null_seguro).
+    // Precisa ser NULLS NOT DISTINCT e não um @@unique comum do Prisma:
+    // no Postgres, duas linhas com loteId NULL não colidem num índice
+    // comum, e uma SAIDA_VENDA pré-lote tem loteId NULL — sem o índice
+    // parcial, um segundo estorno dessa linha passaria batido e creditaria
+    // o estoque duas vezes, em silêncio.
     const cancelando =
       status === "cancelled" && orderExists.status !== "cancelled";
 
     // Estoque e status do pedido, tudo ou nada. Timeout explícito de
     // 15s: a trava de linha (SELECT ... FOR UPDATE) que aplicarMovimentos
-    // usa por insumo (Task 5) pode enfileirar cancelamentos concorrentes
+    // usa por insumo pode enfileirar cancelamentos concorrentes
     // no mesmo insumo além do padrão do Prisma para transação interativa
     // (5s), abortando com P2028.
     const updatedOrder = await prisma.$transaction(

@@ -312,6 +312,7 @@ Nenhum destes bloqueia; estão listados para quem for encostar no código.
 | 4.12 | `migration.sql:131` | `ON DELETE SET NULL` em `StockMovement.orderId` emite UPDATE, que o trigger bloqueia — Order com movimento nunca pode ser excluído. Latente: nenhum caminho exclui Orders |
 | 4.13 | `src/test/db.ts:12` | `limparEstoque` não trunca `Order`/`Product`/`Category`/`Tenant`; `foxdelivery_test` acumula entre execuções |
 | 4.14 | `aplicarMovimentos.test.ts:154` | Teste de corrida sem barreira: ~1 falso-positivo em 20 execuções a frio |
+| 4.15 | `prisma/migrations/20260827115615_estoque_lote/migration.sql:46` | `ON DELETE SET NULL` em `StockMovement.loteId` — mesma classe do 4.12: excluir um `StockLote` referenciado emite UPDATE em `StockMovement`, que o trigger bloqueia, e o erro nomeia "StockMovement" em vez de admitir que o problema é a exclusão do lote. `ON DELETE RESTRICT` diria a verdade. **Decisão (fix-final-C, 2026-08-27): não corrigido.** Nenhuma rota exclui `StockLote` hoje (latente, como o 4.12). Corrigir exigiria uma migration NOVA (esta FK já foi aplicada; migrations são imutáveis) e mexeria no teste `"detecta LOTE APAGADO"` em `invariante.test.ts`, que dropa e recria esta FK à mão com `ON DELETE SET NULL` — o próximo a encostar aqui pode reabrir esta decisão, mas precisa atualizar aquele teste junto. Documentado também como comentário em `prisma/schema.prisma` junto ao campo `StockMovement.lote`. |
 
 ---
 
@@ -360,6 +361,45 @@ adiados, quando na verdade rodam no mesmo client das novas transações (item 3.
 O padrão comum: **corrigir a primitiva não impede o chamador de reintroduzir o
 problema.** Aconteceu duas vezes nesta branch, em dois eixos diferentes —
 concorrência (corrigido durante a execução) e valoração (não corrigido, item 3.1).
+
+---
+
+## 7. SQL cru que `prisma migrate dev` (shadow diff) pode apagar sem avisar
+
+O schema Prisma não modela três objetos do subsistema de estoque — todos criados
+por SQL cru dentro de uma migration, nunca representados em
+`prisma/schema.prisma`:
+
+| Objeto | Onde é criado | Por que Prisma não modela |
+|---|---|---|
+| Trigger `stock_movement_append_only` (bloqueia UPDATE/DELETE em `StockMovement`) | `20260825183444_estoque_insumo_ficha_tecnica/migration.sql` | Prisma não tem sintaxe para triggers |
+| `stock_lote_sem_origem_unico` (índice único parcial, `WHERE "semOrigem" = true`) | `20260827115615_estoque_lote/migration.sql` | Prisma não modela índice parcial |
+| `stock_movement_pedido_unico` (índice único parcial, `NULLS NOT DISTINCT`, `WHERE "orderId" IS NOT NULL`) | `20260827130000_estoque_movimento_pedido_unico_null_seguro/migration.sql` | Prisma não modela `NULLS NOT DISTINCT` nem índice parcial |
+
+**O risco:** este ambiente não tem TTY (`prisma migrate dev` falha com "the
+environment is non-interactive"), então toda migration da branch foi gerada via
+`prisma migrate diff --from-migrations ... --to-schema-datamodel ... --shadow-database-url ...`
+e aplicada com `prisma migrate deploy` — nunca `migrate dev`. Mas o dia em que
+alguém (ou um ambiente com TTY) rodar `prisma migrate dev` de verdade, o Prisma
+compara o schema.prisma contra o histórico de migrations via um banco-sombra: como
+os três objetos acima não existem no `schema.prisma`, o Prisma os enxerga como
+"drift" — coisas que estão no banco mas não deveriam — e o diff gerado por
+`migrate dev` pode incluir um `DROP TRIGGER`/`DROP INDEX` para cada um, silenciosamente reabrindo o buraco que cada um fecha:
+
+- sem o trigger, o razão deixa de ser append-only;
+- sem `stock_lote_sem_origem_unico`, dois lotes virtuais concorrentes podem ser
+  criados para o mesmo insumo (`garantirLoteVirtual`'s `ON CONFLICT` para de ter
+  o que conflitar);
+- sem `stock_movement_pedido_unico`, o double-credit do Important 1 (ver commit
+  `fix-final-C`) volta a ser possível.
+
+**Mitigação:** nenhuma automática — só este registro. Antes de rodar
+`prisma migrate dev` neste projeto (ou aceitar um diff gerado por ele), confira
+manualmente que os três objetos acima sobrevivem no SQL gerado; se o diff propuser
+removê-los, edite a migration gerada para não incluir esses `DROP`s antes de
+aplicar. O padrão já usado nesta branch (`migrate diff` + edição manual +
+`migrate deploy`) evita o problema por completo — continuar usando esse padrão em
+vez de `migrate dev` é a defesa mais simples.
 
 ---
 

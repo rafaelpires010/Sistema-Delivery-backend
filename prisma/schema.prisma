@@ -511,9 +511,37 @@ model StockMovement {
   motivo        String?
   userTenantId  Int?
   created_at    DateTime      @default(now())
+  // ON DELETE SET NULL (não RESTRICT): decisão deliberada, não descuido.
+  // Nenhuma rota exclui StockLote hoje, então isto é dormente — mas se um
+  // dia alguém excluir um lote referenciado, o SET NULL vira um UPDATE em
+  // StockMovement, que o trigger append-only bloqueia, e o erro nomeia
+  // "StockMovement" em vez de admitir que o problema é a exclusão do lote.
+  // Trocar para RESTRICT exige uma migration nova (esta FK já foi aplicada
+  // e migrations são imutáveis) e também mexeria no teste "detecta LOTE
+  // APAGADO" em invariante.test.ts, que dropa e re-cria esta FK à mão.
+  // Mesma classe de problema já aceita e documentada para
+  // StockMovement.orderId (ver docs/superpowers/2026-08-25-estoque-pendencias.md,
+  // item 4.12: "latente, nenhum caminho exclui"). Deixado como está por
+  // esse precedente; ver a mesma doc para o registro completo da decisão.
   lote          StockLote?    @relation(fields: [loteId], references: [id])
   loteId        Int?
 
-  @@unique([orderId, insumoId, tipo, loteId])
+  // SEM @@unique aqui de propósito. Existiu um @@unique([orderId, insumoId,
+  // tipo, loteId]) até esta migration, mas ele era ativamente enganoso: no
+  // Postgres, duas linhas com loteId NULL não colidem num índice comum, e
+  // uma SAIDA_VENDA pré-lote tem loteId NULL — então esse índice deixava
+  // passar um segundo ESTORNO_CANCELAMENTO da mesma venda pré-lote (credita
+  // o estoque duas vezes, em silêncio, sem violar nenhuma constraint). A
+  // idempotência de verdade é stock_movement_pedido_unico — índice único
+  // parcial com NULLS NOT DISTINCT, WHERE "orderId" IS NOT NULL, que Prisma
+  // não modela (assim como o trigger append-only e
+  // stock_lote_sem_origem_unico) — ver
+  // prisma/migrations/20260827130000_estoque_movimento_pedido_unico_null_seguro/
+  // migration.sql e docs/superpowers/2026-08-25-estoque-pendencias.md.
+  // Manter as duas versões (a antiga solta e a nova correta) seria só peso
+  // morto: a nova cobre estritamente mais casos que a antiga (mesmas 4
+  // colunas, mas trata NULL igual), então nenhuma linha rejeitada pela
+  // antiga escaparia da nova — e conservar a antiga arrisca alguém ler o
+  // schema, achar que ali é a proteção real, e reintroduzir este bug.
   @@index([tenantId, insumoId, created_at])
 }

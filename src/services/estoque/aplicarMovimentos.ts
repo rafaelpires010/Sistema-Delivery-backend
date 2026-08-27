@@ -7,7 +7,15 @@ export type MovimentoInput = {
   tipo: TipoMovimento;
   custoUnitario?: Prisma.Decimal;  // obrigatório quando cria lote
   validade?: Date | null;          // só em entrada que cria lote
-  loteId?: number;                 // só em estorno: alvo explícito
+  // Três estados, não dois — `null` é distinto de `undefined` aqui:
+  //   número  -> aplica NAQUELE lote (estorno de venda com lote real);
+  //   null    -> estorno de venda PRÉ-LOTE (a venda original tem loteId
+  //              NULL): grava loteId NULL no razão também, em vez de ir
+  //              ao lote virtual como um ajuste comum — ver
+  //              aplicarReversaoSemLote() para o porquê;
+  //   undefined -> sem alvo explícito, aplicarMovimentos decide o caminho
+  //              (cria lote / vai ao virtual / consome FEFO).
+  loteId?: number | null;
 };
 
 export type OrigemMovimento = {
@@ -27,20 +35,24 @@ const CRIA_LOTE: TipoMovimento[] = ["ENTRADA_COMPRA", "PRODUCAO_ENTRADA"];
  * transação.
  *
  * CONTRATO DE PRÉ-AGREGAÇÃO: o chamador deve agrupar por insumo+tipo os
- * movimentos desta lista ANTES de chamar esta função. A constraint
- * @@unique([orderId, insumoId, tipo, loteId]) permite só uma linha de
- * StockMovement por combinação desses quatro campos; duas entradas deste
- * array para o mesmo insumo+tipo sob o mesmo orderId, por exemplo, fariam
- * o segundo INSERT do razão violar a constraint e abortar a transação
- * inteira. Dentro de UMA entrada, o consumo FEFO já acumula por lote
- * internamente (ver consumirFefo) - é só entre entradas distintas desta
- * lista que a responsabilidade de agregar é do chamador.
+ * movimentos desta lista ANTES de chamar esta função. O índice único
+ * stock_movement_pedido_unico (orderId, insumoId, tipo, loteId — SQL cru,
+ * ver migration 20260827130000_estoque_movimento_pedido_unico_null_seguro)
+ * permite só uma linha de StockMovement por combinação desses quatro
+ * campos quando orderId não é nulo; duas entradas deste array para o
+ * mesmo insumo+tipo sob o mesmo orderId, por exemplo, fariam o segundo
+ * INSERT do razão violar o índice e abortar a transação inteira. Dentro
+ * de UMA entrada, o consumo FEFO já acumula por lote internamente (ver
+ * consumirFefo) - é só entre entradas distintas desta lista que a
+ * responsabilidade de agregar é do chamador.
  *
- * Quatro caminhos, decididos por tipo e sinal:
- *   1. `loteId` explícito  -> aplica naquele lote (estorno)
- *   2. tipo em CRIA_LOTE   -> cria lote novo
- *   3. positivo, outro tipo-> lote virtual (ajuste sem procedência)
- *   4. negativo            -> consome FEFO, sobra vai ao virtual
+ * Cinco caminhos, decididos por `loteId`, tipo e sinal:
+ *   1. `loteId` número      -> aplica NAQUELE lote (estorno com lote real)
+ *   2. `loteId` null        -> reversão de venda PRÉ-LOTE: credita o lote
+ *      virtual, mas grava loteId NULL no razão (ver aplicarReversaoSemLote)
+ *   3. tipo em CRIA_LOTE    -> cria lote novo
+ *   4. positivo, outro tipo -> lote virtual (ajuste sem procedência)
+ *   5. negativo             -> consome FEFO, sobra vai ao virtual
  *
  * ORDEM DE TRAVA: antes de decidir o caminho, travarLotesDoInsumo() trava
  * TODOS os lotes do insumo (real e virtual), numa sequência FIXA e IGUAL
@@ -94,7 +106,13 @@ export async function aplicarMovimentos(
       tx, mov.insumoId, origem.tenantId
     );
 
-    if (mov.loteId !== undefined) {
+    if (mov.loteId === null) {
+      // ANTES de `mov.loteId !== undefined` de propósito: `null` também
+      // passa nesse teste (null !== undefined), e cairia no caminho 1 com
+      // um loteId que não existe em `lotes`, estourando "lote null não
+      // encontrado".
+      await aplicarReversaoSemLote(tx, mov, origem, virtualId);
+    } else if (mov.loteId !== undefined) {
       await aplicarEmLote(tx, mov, origem, mov.loteId, lotes);
     } else if (CRIA_LOTE.includes(mov.tipo)) {
       await criarLoteEMovimento(tx, mov, origem);
@@ -205,6 +223,68 @@ async function aplicarEmLote(
 }
 
 /**
+ * Reverte uma SAIDA_VENDA pré-lote (a venda original tem `loteId` NULL —
+ * nunca pôde ser backfilled, o trigger append-only recusa UPDATE). Grava
+ * a linha do razão com `loteId` NULL também, espelhando a venda original,
+ * em vez de ir ao lote virtual como um ajuste comum (`aplicarEmLote` com
+ * `virtualId`) iria.
+ *
+ * Por quê: um SEGUNDO estorno da MESMA venda pré-lote — reabertura do
+ * pedido (cancelar -> descancelar -> cancelar de novo, ver
+ * orderController.ts) — precisa colidir com o primeiro sob
+ * stock_movement_pedido_unico (índice único parcial, NULLS NOT DISTINCT,
+ * ver migration 20260827130000_estoque_movimento_pedido_unico_null_seguro).
+ * Isso só é possível se AMBAS as linhas tiverem loteId NULL: NULLS NOT
+ * DISTINCT faz duas linhas com loteId NULL colidirem entre si, mas NUNCA
+ * faz NULL colidir com um valor concreto (verificado empiricamente contra
+ * o Postgres real - não é intuição). Se este estorno fosse gravado com
+ * loteId=virtualId (o caminho comum de "positivo sem lote explícito"), um
+ * SEGUNDO estorno da mesma venda escreveria o MESMO virtualId de novo e
+ * colidiria correndo - MAS um estorno pré-migração já existente (gravado
+ * quando o conceito de lote nem existia, loteId NULL por construção)
+ * NUNCA colidiria com um virtualId novo, porque NULL e um inteiro
+ * concreto nunca são iguais em índice nenhum, com ou sem NULLS NOT
+ * DISTINCT. É exatamente esse buraco que fazia um pedido pré-lote já
+ * cancelado uma vez (antes desta migração de lote existir) poder ser
+ * descancelado e cancelado de novo hoje, creditando o estoque uma segunda
+ * vez em silêncio, sem violar nenhuma constraint.
+ *
+ * O saldo credita o lote virtual (não há lote real de origem para uma
+ * venda que nunca teve lote) — mas soma em `quantidadeInicial` e
+ * `quantidade` NO MESMO PASSO, não só em `quantidade`. Se só `quantidade`
+ * subisse, a invariante de nível LOTE (StockLote.quantidade ==
+ * quantidadeInicial + SUM(movimentos com loteId = este lote)) quebraria
+ * para o lote virtual: sua quantidade teria subido sem nenhum movimento
+ * apontando para ele (este movimento aponta loteId=NULL, não virtualId).
+ * Subir os dois campos junto mantém a equação balanceada nos dois lados,
+ * e fecha a invariante de nível RAZAO pela MESMA lógica que a migração
+ * usou para os lotes-ponte (ver migration 20260827115615_estoque_lote):
+ * `quantidadeInicial` existe exatamente para representar saldo cuja
+ * origem não pode ser expressa como `loteId` num StockMovement.
+ */
+async function aplicarReversaoSemLote(
+  tx: Prisma.TransactionClient, mov: MovimentoInput,
+  origem: OrigemMovimento, virtualId: number
+): Promise<void> {
+  if (mov.quantidade.lessThanOrEqualTo(0)) {
+    throw new Error(
+      `Reversão sem lote (loteId null) exige quantidade positiva; ` +
+      `recebido ${mov.quantidade.toString()} no insumo ${mov.insumoId}.`
+    );
+  }
+  await tx.stockLote.update({
+    where: { id: virtualId },
+    data: {
+      quantidade: { increment: mov.quantidade },
+      quantidadeInicial: { increment: mov.quantidade },
+    },
+  });
+  await gravarMovimento(
+    tx, mov, origem, null, mov.quantidade, mov.custoUnitario ?? ZERO
+  );
+}
+
+/**
  * Consome FEFO sobre lotes já travados (travarLotesDoInsumo). Acumula o
  * delta por loteId num Map antes de escrever: se o lote virtual tiver
  * saldo positivo (de um ajuste anterior), ele participa do FEFO como
@@ -274,7 +354,7 @@ async function consumirFefo(
 
 async function gravarMovimento(
   tx: Prisma.TransactionClient, mov: MovimentoInput, origem: OrigemMovimento,
-  loteId: number, quantidade: Prisma.Decimal, custoUnitario: Prisma.Decimal
+  loteId: number | null, quantidade: Prisma.Decimal, custoUnitario: Prisma.Decimal
 ): Promise<void> {
   const [{ saldo }] = await tx.$queryRaw<{ saldo: Prisma.Decimal }[]>`
     SELECT COALESCE(SUM(quantidade), 0) AS saldo
