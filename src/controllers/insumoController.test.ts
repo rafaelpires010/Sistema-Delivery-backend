@@ -1,7 +1,13 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { Prisma } from "@prisma/client";
 import { prismaTest, limparEstoque } from "../test/db";
-import { UNIDADES_VALIDAS, validarUnidade, atualizarInsumo, listarInsumos } from "./insumoController";
+import {
+  UNIDADES_VALIDAS,
+  validarUnidade,
+  criarInsumo,
+  atualizarInsumo,
+  listarInsumos,
+} from "./insumoController";
 
 function mockRes() {
   const res: any = {};
@@ -197,6 +203,179 @@ describe("insumo no banco", () => {
       expect(oregano).toBeDefined();
       expect(oregano.quantidade).toBe("0");
       expect(oregano.custoMedio).toBe("0");
+    });
+  });
+
+  describe("tipo e codigo", () => {
+    async function tenant(slug: string) {
+      return prismaTest.tenant.upsert({
+        where: { slug },
+        update: {},
+        create: { slug, nome: slug, main_color: "#000", OnClose: false },
+      });
+    }
+
+    it("cria com tipo e codigo válidos e persiste ambos", async () => {
+      await tenant("test-estoque");
+      const req: any = {
+        params: { tenantSlug: "test-estoque" },
+        body: {
+          nome: "Refrigerante Lata",
+          unidadeBase: "un",
+          tipo: "REVENDA",
+          codigo: "REF-001",
+        },
+      };
+      const res = mockRes();
+      await criarInsumo(req, res);
+
+      expect(res.statusCode).toBe(201);
+      expect(res.body.tipo).toBe("REVENDA");
+      expect(res.body.codigo).toBe("REF-001");
+
+      // Lê de volta via listarInsumos para confirmar que persistiu no banco,
+      // não apenas no objeto retornado pelo create.
+      const listReq: any = { params: { tenantSlug: "test-estoque" } };
+      const listRes = mockRes();
+      await listarInsumos(listReq, listRes);
+      const encontrado = listRes.body.find((i: any) => i.id === res.body.id);
+      expect(encontrado).toBeDefined();
+      expect(encontrado.tipo).toBe("REVENDA");
+      expect(encontrado.codigo).toBe("REF-001");
+    });
+
+    it("recusa tipo inválido com 400 e mensagem citando os valores aceitos", async () => {
+      await tenant("test-estoque");
+      const req: any = {
+        params: { tenantSlug: "test-estoque" },
+        body: { nome: "Coisa", unidadeBase: "un", tipo: "NAO_EXISTE" },
+      };
+      const res = mockRes();
+      await criarInsumo(req, res);
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error).toBe(
+        "tipo deve ser um de: MATERIA_PRIMA, PRODUZIDO, REVENDA"
+      );
+    });
+
+    it("normaliza codigo só de espaços para NULL, não para string vazia", async () => {
+      await tenant("test-estoque");
+      const req: any = {
+        params: { tenantSlug: "test-estoque" },
+        body: { nome: "Farinha", unidadeBase: "g", codigo: "   " },
+      };
+      const res = mockRes();
+      await criarInsumo(req, res);
+
+      expect(res.statusCode).toBe(201);
+      expect(res.body.codigo).toBeNull();
+
+      const salvo = await prismaTest.insumo.findUnique({
+        where: { id: res.body.id },
+      });
+      expect(salvo?.codigo).toBeNull();
+    });
+
+    it("recusa dois insumos com o mesmo codigo no mesmo tenant com 409", async () => {
+      await tenant("test-estoque");
+      const req1: any = {
+        params: { tenantSlug: "test-estoque" },
+        body: { nome: "Insumo A", unidadeBase: "un", codigo: "DUP-1" },
+      };
+      const res1 = mockRes();
+      await criarInsumo(req1, res1);
+      expect(res1.statusCode).toBe(201);
+
+      const req2: any = {
+        params: { tenantSlug: "test-estoque" },
+        body: { nome: "Insumo B", unidadeBase: "un", codigo: "DUP-1" },
+      };
+      const res2 = mockRes();
+      await criarInsumo(req2, res2);
+
+      expect(res2.statusCode).toBe(409);
+      expect(res2.body.error).toBe("Já existe um insumo com esse código.");
+    });
+
+    it("permite o mesmo codigo em tenants diferentes", async () => {
+      await tenant("test-estoque");
+      await tenant("test-estoque-2");
+
+      const req1: any = {
+        params: { tenantSlug: "test-estoque" },
+        body: { nome: "Insumo A", unidadeBase: "un", codigo: "COMPARTILHADO" },
+      };
+      const res1 = mockRes();
+      await criarInsumo(req1, res1);
+
+      const req2: any = {
+        params: { tenantSlug: "test-estoque-2" },
+        body: { nome: "Insumo A", unidadeBase: "un", codigo: "COMPARTILHADO" },
+      };
+      const res2 = mockRes();
+      await criarInsumo(req2, res2);
+
+      expect(res1.statusCode).toBe(201);
+      expect(res2.statusCode).toBe(201);
+      expect(res1.body.codigo).toBe("COMPARTILHADO");
+      expect(res2.body.codigo).toBe("COMPARTILHADO");
+    });
+
+    it("atualizar apenas o nome não altera tipo nem codigo", async () => {
+      const t = await tenant("test-estoque");
+      const insumo = await prismaTest.insumo.create({
+        data: {
+          tenantId: t.id,
+          nome: "Molho",
+          unidadeBase: "ml",
+          tipo: "PRODUZIDO",
+          codigo: "MOL-1",
+        },
+      });
+
+      const req: any = {
+        params: { tenantSlug: "test-estoque", id: String(insumo.id) },
+        body: { nome: "Molho Especial" },
+      };
+      const res = mockRes();
+      await atualizarInsumo(req, res);
+
+      expect(res.body.nome).toBe("Molho Especial");
+      expect(res.body.tipo).toBe("PRODUZIDO");
+      expect(res.body.codigo).toBe("MOL-1");
+
+      const salvo = await prismaTest.insumo.findUnique({
+        where: { id: insumo.id },
+      });
+      expect(salvo?.tipo).toBe("PRODUZIDO");
+      expect(salvo?.codigo).toBe("MOL-1");
+    });
+
+    it("atualizar com codigo vazio limpa o campo para NULL", async () => {
+      const t = await tenant("test-estoque");
+      const insumo = await prismaTest.insumo.create({
+        data: {
+          tenantId: t.id,
+          nome: "Suco",
+          unidadeBase: "un",
+          codigo: "SUC-1",
+        },
+      });
+
+      const req: any = {
+        params: { tenantSlug: "test-estoque", id: String(insumo.id) },
+        body: { codigo: "" },
+      };
+      const res = mockRes();
+      await atualizarInsumo(req, res);
+
+      expect(res.body.codigo).toBeNull();
+
+      const salvo = await prismaTest.insumo.findUnique({
+        where: { id: insumo.id },
+      });
+      expect(salvo?.codigo).toBeNull();
     });
   });
 });

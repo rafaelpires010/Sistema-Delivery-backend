@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { Prisma } from "@prisma/client";
+import { Prisma, TipoInsumo } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 
 /**
@@ -11,6 +11,27 @@ export const UNIDADES_VALIDAS = ["g", "ml", "un"] as const;
 
 export function validarUnidade(u: string): boolean {
   return (UNIDADES_VALIDAS as readonly string[]).includes(u);
+}
+
+/**
+ * Classificação do insumo: matéria-prima, produzido internamente (ficha
+ * técnica própria) ou revenda (comprado pronto, ex.: refrigerantes).
+ */
+export const TIPOS_VALIDOS = Object.values(TipoInsumo);
+
+export function validarTipo(t: string): t is TipoInsumo {
+  return (TIPOS_VALIDOS as readonly string[]).includes(t);
+}
+
+/**
+ * Normaliza `codigo`: string vazia/só espaço vira `undefined` (ausente) ou
+ * `null` (limpar), nunca `""` — senão dois insumos com codigo "" colidiriam
+ * no @@unique([tenantId, codigo]), já que NULL não colide no Postgres mas
+ * "" colide.
+ */
+function normalizarCodigo(codigo: string | null): string | null {
+  const trimmed = codigo === null ? "" : codigo.trim();
+  return trimmed === "" ? null : trimmed;
 }
 
 async function tenantPorSlug(slug: string) {
@@ -83,10 +104,12 @@ export const listarInsumos = async (req: Request, res: Response) => {
 export const criarInsumo = async (req: Request, res: Response) => {
   try {
     const { tenantSlug } = req.params;
-    const { nome, unidadeBase, estoqueMinimo } = req.body as {
+    const { nome, unidadeBase, estoqueMinimo, tipo, codigo } = req.body as {
       nome?: string;
       unidadeBase?: string;
       estoqueMinimo?: string;
+      tipo?: string;
+      codigo?: string | null;
     };
 
     if (!nome?.trim())
@@ -94,6 +117,11 @@ export const criarInsumo = async (req: Request, res: Response) => {
     if (!unidadeBase || !validarUnidade(unidadeBase)) {
       return res.status(400).json({
         error: `unidadeBase deve ser uma de: ${UNIDADES_VALIDAS.join(", ")}`,
+      });
+    }
+    if (tipo !== undefined && !validarTipo(tipo)) {
+      return res.status(400).json({
+        error: `tipo deve ser um de: ${TIPOS_VALIDOS.join(", ")}`,
       });
     }
 
@@ -108,6 +136,8 @@ export const criarInsumo = async (req: Request, res: Response) => {
           nome: nome.trim(),
           unidadeBase,
           estoqueMinimo: new Prisma.Decimal(estoqueMinimo ?? 0),
+          ...(tipo !== undefined ? { tipo } : {}),
+          ...(codigo !== undefined ? { codigo: normalizarCodigo(codigo) } : {}),
         },
       });
       return res.status(201).json({
@@ -119,6 +149,12 @@ export const criarInsumo = async (req: Request, res: Response) => {
         e instanceof Prisma.PrismaClientKnownRequestError &&
         e.code === "P2002"
       ) {
+        const target = (e.meta?.target as string[] | undefined) ?? [];
+        if (target.includes("codigo")) {
+          return res
+            .status(409)
+            .json({ error: "Já existe um insumo com esse código." });
+        }
         return res
           .status(409)
           .json({ error: "Já existe um insumo com esse nome." });
@@ -135,10 +171,12 @@ export const criarInsumo = async (req: Request, res: Response) => {
 export const atualizarInsumo = async (req: Request, res: Response) => {
   try {
     const { tenantSlug, id } = req.params;
-    const { nome, estoqueMinimo, ativo } = req.body as {
+    const { nome, estoqueMinimo, ativo, tipo, codigo } = req.body as {
       nome?: string;
       estoqueMinimo?: string;
       ativo?: boolean;
+      tipo?: string;
+      codigo?: string | null;
     };
 
     // unidadeBase NÃO é editável: trocá-la reinterpretaria todo o histórico
@@ -152,6 +190,11 @@ export const atualizarInsumo = async (req: Request, res: Response) => {
     if (nome !== undefined && !nome.trim()) {
       return res.status(400).json({ error: "Nome é obrigatório." });
     }
+    if (tipo !== undefined && !validarTipo(tipo)) {
+      return res.status(400).json({
+        error: `tipo deve ser um de: ${TIPOS_VALIDOS.join(", ")}`,
+      });
+    }
 
     const tenant = await tenantPorSlug(tenantSlug);
     if (!tenant)
@@ -163,20 +206,45 @@ export const atualizarInsumo = async (req: Request, res: Response) => {
     if (!insumo)
       return res.status(404).json({ error: "Insumo não encontrado." });
 
-    const atualizado = await prisma.insumo.update({
-      where: { id: insumo.id },
-      data: {
-        ...(nome !== undefined ? { nome: nome.trim() } : {}),
-        ...(estoqueMinimo !== undefined
-          ? { estoqueMinimo: new Prisma.Decimal(estoqueMinimo) }
-          : {}),
-        ...(ativo !== undefined ? { ativo } : {}),
-      },
-    });
-    return res.json({
-      ...atualizado,
-      estoqueMinimo: atualizado.estoqueMinimo.toString(),
-    });
+    try {
+      // "codigo" ausente do body => não mexe. "codigo" presente (mesmo
+      // "" ou null) => normaliza e grava, permitindo limpar o campo.
+      const atualizado = await prisma.insumo.update({
+        where: { id: insumo.id },
+        data: {
+          ...(nome !== undefined ? { nome: nome.trim() } : {}),
+          ...(estoqueMinimo !== undefined
+            ? { estoqueMinimo: new Prisma.Decimal(estoqueMinimo) }
+            : {}),
+          ...(ativo !== undefined ? { ativo } : {}),
+          ...(tipo !== undefined ? { tipo } : {}),
+          ...("codigo" in req.body
+            ? { codigo: normalizarCodigo(codigo ?? null) }
+            : {}),
+        },
+      });
+      return res.json({
+        ...atualizado,
+        estoqueMinimo: atualizado.estoqueMinimo.toString(),
+      });
+    } catch (e) {
+      if (
+        e instanceof Prisma.PrismaClientKnownRequestError &&
+        e.code === "P2002"
+      ) {
+        const target = (e.meta?.target as string[] | undefined) ?? [];
+        if (target.includes("codigo")) {
+          return res
+            .status(409)
+            .json({ error: "Já existe um insumo com esse código." });
+        }
+        return res
+          .status(409)
+          .json({ error: "Já existe um insumo com esse nome." });
+      }
+      console.error("Erro ao atualizar insumo:", e);
+      return res.status(500).json({ error: "Erro ao atualizar insumo." });
+    }
   } catch (e) {
     console.error("Erro ao atualizar insumo:", e);
     return res.status(500).json({ error: "Erro ao atualizar insumo." });
