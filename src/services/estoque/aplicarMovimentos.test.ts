@@ -475,3 +475,61 @@ describe("regressão: ordem de trava pré-fix deadlockava contra uma venda (Crí
     esperaUmaRejeicaoComDeadlock(results);
   }, 20000);
 });
+
+/**
+ * Regressão do Important 1 (achado do review): stock_movement_pedido_unico
+ * (migration 20260827130000_estoque_movimento_pedido_unico_null_seguro) é
+ * NULLS NOT DISTINCT — duas linhas com "orderId" NULL colidiriam entre si
+ * SE o índice não tivesse `WHERE "orderId" IS NOT NULL`. Movimentos
+ * manuais (entrada avulsa, perda, ajuste, produção) nunca têm orderId — é
+ * exatamente esse predicado que os isenta da checagem de unicidade.
+ *
+ * Prova, não suposição: rodei este MESMO teste contra o banco de teste com
+ * o índice recriado SEM o `WHERE "orderId" IS NOT NULL` (só
+ * `NULLS NOT DISTINCT`) — a segunda PERDA falhou com
+ * PrismaClientKnownRequestError "Unique constraint failed on the fields:
+ * (orderId,insumoId,tipo,loteId)" (P2002) dentro de gravarMovimento. Com
+ * o WHERE presente (o que está commitado, e o que este teste roda), as
+ * duas PERDA passam. Isso é o que este teste garante permanentemente: se
+ * alguém "simplificar" a migration removendo o WHERE, este teste passa a
+ * falhar.
+ */
+describe("stock_movement_pedido_unico não bloqueia movimentos manuais repetidos", () => {
+  beforeEach(async () => { await limparEstoque(); });
+
+  it("duas PERDA do mesmo insumo, sem orderId, aplicam as duas (sem P2002)", async () => {
+    const tenant = await prismaTest.tenant.upsert({
+      where: { slug: "test-estoque" }, update: {},
+      create: { slug: "test-estoque", nome: "T", main_color: "#000", OnClose: false },
+    });
+    const insumo = await prismaTest.insumo.create({
+      data: { tenantId: tenant.id, nome: "Queijo", unidadeBase: "g" },
+    });
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: insumo.id, quantidade: D(1000), tipo: "ENTRADA_COMPRA",
+        custoUnitario: D("0.05"),
+      }], { tenantId: tenant.id }));
+
+    // Duas PERDA "iguais": mesmo insumoId, mesmo tipo, sem orderId (nunca
+    // ligadas a pedido). orderId NULL nas duas — é justamente o caso que
+    // NULLS NOT DISTINCT trataria como duplicata se não fosse pelo WHERE.
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: insumo.id, quantidade: D(-10), tipo: "PERDA",
+      }], { tenantId: tenant.id, motivo: "quebra 1" }));
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: insumo.id, quantidade: D(-10), tipo: "PERDA",
+      }], { tenantId: tenant.id, motivo: "quebra 2" }));
+
+    const perdas = await prismaTest.stockMovement.count({
+      where: { insumoId: insumo.id, tipo: "PERDA" },
+    });
+    expect(perdas).toBe(2);
+    const stock = await prismaTest.stock.findUniqueOrThrow({
+      where: { insumoId: insumo.id },
+    });
+    expect(stock.quantidade.toString()).toBe("980");
+  });
+});
