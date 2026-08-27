@@ -152,6 +152,7 @@ model Tenant {
   fichasTecnicas      FichaTecnica[]
   stocks              Stock[]
   stockMovements      StockMovement[]
+  stockLotes          StockLote[]
 }
 
 model TenantInfo {
@@ -406,6 +407,12 @@ enum TipoMovimento {
   PRODUCAO_ENTRADA
 }
 
+enum TipoInsumo {
+  MATERIA_PRIMA
+  PRODUZIDO
+  REVENDA
+}
+
 model Insumo {
   id            Int      @id @default(autoincrement())
   tenant        Tenant   @relation(fields: [tenantId], references: [id])
@@ -416,13 +423,37 @@ model Insumo {
   ativo         Boolean  @default(true)
   created_at    DateTime @default(now())
   updated_at    DateTime @updatedAt
+  tipo          TipoInsumo @default(MATERIA_PRIMA)
+  codigo        String?
 
   saldo         Stock?
   movimentos    StockMovement[]
   usadoEmFichas FichaTecnicaItem[]
   fichaPropria  FichaTecnica?      @relation("FichaDoInsumo")
+  lotes         StockLote[]
 
   @@unique([tenantId, nome])
+  @@unique([tenantId, codigo])
+  @@index([tenantId])
+}
+
+model StockLote {
+  id                Int       @id @default(autoincrement())
+  tenant            Tenant    @relation(fields: [tenantId], references: [id])
+  tenantId          Int
+  insumo            Insumo    @relation(fields: [insumoId], references: [id])
+  insumoId          Int
+  quantidadeInicial Decimal   @default(0) @db.Decimal(18, 6)
+  quantidade        Decimal   @db.Decimal(18, 6)
+  custoUnitario     Decimal   @db.Decimal(18, 6)
+  validade          DateTime?
+  semOrigem         Boolean   @default(false)
+  created_at        DateTime  @default(now())
+  updated_at        DateTime  @updatedAt
+
+  movimentos        StockMovement[]
+
+  @@index([insumoId, validade, id])
   @@index([tenantId])
 }
 
@@ -460,7 +491,6 @@ model Stock {
   insumo     Insumo   @relation(fields: [insumoId], references: [id])
   insumoId   Int      @unique
   quantidade Decimal  @default(0) @db.Decimal(18, 6)
-  custoMedio Decimal  @default(0) @db.Decimal(18, 6)
   updated_at DateTime @updatedAt
 
   @@index([tenantId])
@@ -481,7 +511,9 @@ model StockMovement {
   motivo        String?
   userTenantId  Int?
   created_at    DateTime      @default(now())
+  lote          StockLote?    @relation(fields: [loteId], references: [id])
+  loteId        Int?
 
-  @@unique([orderId, insumoId, tipo])
+  @@unique([orderId, insumoId, tipo, loteId])
   @@index([tenantId, insumoId, created_at])
 }
