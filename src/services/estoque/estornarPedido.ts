@@ -12,9 +12,13 @@ import { aplicarMovimentos } from "./aplicarMovimentos";
  * entre a venda e o cancelamento pode ter mexido na média, e estornar
  * ao valor novo inventaria lucro ou prejuízo que não aconteceu.
  *
+ * Cada estorno devolve ao MESMO lote (`loteId`) de onde a venda tirou —
+ * com FEFO, uma venda que atravessa vários lotes grava um SAIDA_VENDA por
+ * lote, e o estorno espelha isso, uma linha por lote de origem.
+ *
  * Idempotência é garantida pela constraint @@unique([orderId, insumoId,
- * tipo]) — um segundo estorno lança erro no banco em vez de duplicar o
- * saldo. Não usar check-then-write aqui: é corrida.
+ * tipo, loteId]) — um segundo estorno lança erro no banco em vez de
+ * duplicar o saldo. Não usar check-then-write aqui: é corrida.
  */
 export async function estornarPedido(
   tx: Prisma.TransactionClient,
@@ -34,6 +38,11 @@ export async function estornarPedido(
       quantidade: v.quantidade.negated(), // saída negativa vira entrada positiva
       tipo: "ESTORNO_CANCELAMENTO" as const,
       custoUnitario: v.custoUnitario,
+      // Devolve ao MESMO lote que foi consumido. Sem isto, o estorno criaria
+      // lote novo ou iria ao virtual, e a rastreabilidade se perderia.
+      // Vendas pré-lote (loteId nulo) caem no caminho de ajuste positivo e
+      // vão ao virtual - não existe lote para devolver.
+      loteId: v.loteId ?? undefined,
     })),
     { tenantId, orderId }
   );
