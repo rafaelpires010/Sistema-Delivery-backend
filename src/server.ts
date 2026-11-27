@@ -21,6 +21,7 @@ import cupomRouter from "./routes/cupomRouter";
 import formaPagamentoRouter from "./routes/formaPagamentoRouter";
 import vendasRouter from "./routes/vendasRouter";
 import superAdminRoutes from "./routes/painel-adm/superAdmin";
+import agenteDeImpressaoRoutes from "./routes/agenteDeImpressao";
 
 /**
  * O servidor fala HTTP puro, numa porta alta, sempre — em desenvolvimento e em
@@ -63,6 +64,9 @@ app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 app.use("/admin", adminRoutes);
+// Fora de /admin: o agente se autentica por token de loja, nao por JWT de
+// pessoa. Ver routes/agenteDeImpressao.ts.
+app.use("/", agenteDeImpressaoRoutes);
 app.use("/super-admin", superAdminRoutes);
 app.use(
   "/",

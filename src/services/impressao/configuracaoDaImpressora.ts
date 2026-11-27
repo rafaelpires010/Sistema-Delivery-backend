@@ -12,6 +12,9 @@ import type { DestinoDeImpressao } from "./enviarParaImpressora";
 export type ModoDeImpressao = "REDE" | "WINDOWS";
 
 export type ConfiguracaoLida = {
+  /// Ligado, o servidor enfileira em vez de enviar, e o agente da loja
+  /// imprime. Ver filaDeImpressao.ts.
+  viaAgente: boolean;
   modo: ModoDeImpressao;
   host: string | null;
   porta: number;
@@ -117,6 +120,9 @@ export function lerConfiguracao(corpo: any): Leitura {
       // Ausente = ligada: quem acabou de cadastrar quer imprimir.
       ativa: corpo?.ativa === undefined ? true : corpo?.ativa !== false,
       vias: viasLidas,
+      // Ausente = desligado. Quem nao sabe o que e o agente tem o servidor
+      // falando direto com a impressora, que e o comportamento antigo.
+      viaAgente: corpo?.viaAgente === true,
     },
   };
 }

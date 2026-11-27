@@ -167,6 +167,7 @@ model Tenant {
   regrasDeRecebimento   RegraDeRecebimento[]
   parametrosDePreco     ParametrosDePreco?
   impressora            ImpressoraDaLoja?
+  filaDeImpressao FilaDeImpressao[]
 }
 
 model TenantInfo {
@@ -1098,6 +1099,31 @@ model ImpressoraDaLoja {
   /// o cliente leva a dele.
   vias Int @default(1)
 
+  /// QUEM FALA COM A IMPRESSORA: o servidor, ou um agente dentro da loja.
+  ///
+  /// Enquanto o backend rodava no computador da loja, ele mesmo alcancava a
+  /// termica. Com o backend numa VPS isso acabou: `192.168.x.x` e
+  /// `\\PC\EPSON` sao enderecos da rede da loja, e da internet eles nao
+  /// existem. Ligado, o servidor para de enviar e passa a ENFILEIRAR; o
+  /// agente instalado no PC da loja busca a fila e imprime de la.
+  ///
+  /// O destino (host/porta/caminho) continua sendo o destes campos acima e
+  /// viaja junto com cada nota: o agente nao guarda configuracao, para
+  /// trocar de impressora continuar sendo coisa de painel, nao de editar
+  /// arquivo no balcao.
+  viaAgente Boolean @default(false)
+
+  /// Segredo que o agente apresenta para buscar a fila desta loja.
+  ///
+  /// NAO e o login de ninguem: o agente roda sem pessoa na frente, e um
+  /// token proprio pode ser revogado (gerando outro no painel) sem derrubar
+  /// o acesso de nenhum usuario. Nulo = agente ainda nao configurado.
+  tokenDoAgente String? @unique
+
+  /// Ultima vez que o agente apareceu. So para a tela poder dizer "o agente
+  /// nao da sinal ha 20 minutos" em vez de deixar a nota sumir em silencio.
+  agenteVistoEm DateTime?
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 }
@@ -1126,4 +1152,49 @@ model ParametrosDePreco {
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
+}
+
+/// Uma nota esperando para ser impressa pelo agente da loja.
+///
+/// POR QUE EXISTE UMA FILA, e nao um envio direto: entre o pedido chegar e a
+/// nota sair ha uma rede inteira e um computador que pode estar desligado. Se
+/// o servidor tentasse entregar na hora, nota feita com o PC da loja fora do
+/// ar sumiria — e ninguem descobriria, porque nao ha erro quando nao ha para
+/// quem reclamar. Gravada, ela espera; o agente volta e imprime.
+///
+/// A linha NAO e apagada depois de impressa: vira historico com `entregueEm`
+/// preenchido. Fila vazia e fila onde tudo deu certo ficam iguais se a gente
+/// apagar, e a primeira pergunta de quem investiga e "ela chegou a existir?".
+model FilaDeImpressao {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  /// De que pedido e esta nota. Nulo no teste de impressao, que nao tem
+  /// pedido nenhum por tras.
+  orderId Int?
+
+  /// As linhas ja montadas, como a nota vai sair. O agente NAO remonta nada:
+  /// se ele montasse, duas versoes do mesmo codigo decidiriam o layout e a
+  /// nota do agente divergiria da do navegador no dia em que uma mudasse.
+  linhas Json
+
+  /// Para onde mandar, copiado do cadastro NO MOMENTO em que a nota entrou na
+  /// fila. Congelado de proposito: trocar a impressora no painel nao deve
+  /// mudar o destino de uma nota que ja estava esperando.
+  destino Json
+
+  vias    Int @default(1)
+  colunas Int @default(32)
+
+  criadoEm   DateTime  @default(now())
+  /// Quando o agente confirmou que saiu no papel. Nulo = ainda esperando.
+  entregueEm DateTime?
+
+  /// Quantas vezes o agente tentou e falhou. Serve para a tela mostrar "nao
+  /// consegui imprimir 5 vezes" em vez de repetir para sempre em silencio.
+  tentativas Int     @default(0)
+  ultimoErro String?
+
+  @@index([tenantId, entregueEm, id])
 }

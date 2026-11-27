@@ -1,3 +1,7 @@
 node_modules
 build
 .env
+
+# O agente guarda o token da loja aqui, e o log do balcao ao lado.
+agente/config.json
+agente/agente.log

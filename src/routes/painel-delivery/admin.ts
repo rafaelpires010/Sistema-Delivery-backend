@@ -132,6 +132,8 @@ import {
 import {
   imprimirPedido,
   notaDoPedido,
+  gerarTokenDoAgenteDaLoja,
+  filaDaImpressora,
   obterImpressora,
   salvarImpressora,
   testarImpressora,
@@ -289,6 +291,22 @@ router.get(
 // enxerga as impressoras do tablet, nunca a termica da cozinha.
 router.get("/:tenantSlug/impressora", verifyJWT, exigirMembroDoTenant, obterImpressora);
 router.put("/:tenantSlug/impressora", verifyJWT, exigirMembroDoTenant, salvarImpressora);
+
+// O agente da loja: um token proprio, mostrado uma vez so, e a fila que ele
+// consome. Gerar de novo invalida o anterior — e assim que se tira o acesso
+// de um computador que saiu da loja.
+router.post(
+  "/:tenantSlug/impressora/agente/token",
+  verifyJWT,
+  exigirMembroDoTenant,
+  gerarTokenDoAgenteDaLoja
+);
+router.get(
+  "/:tenantSlug/impressora/fila",
+  verifyJWT,
+  exigirMembroDoTenant,
+  filaDaImpressora
+);
 // Testa o que foi DIGITADO, antes de salvar: conferir o endereco com a
 // impressora na frente e o unico jeito honesto de saber que acertou.
 router.post("/:tenantSlug/impressora/teste", verifyJWT, exigirMembroDoTenant, testarImpressora);

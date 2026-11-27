@@ -11,6 +11,11 @@ import {
 } from "../services/impressao/enviarParaImpressora";
 import { linhasDaNota } from "../services/impressao/notaDoPedido";
 import { carregarPedidoParaNota } from "../services/impressao/pedidoParaNota";
+import {
+  enfileirarNota,
+  gerarTokenDoAgente,
+  situacaoDaFila,
+} from "../services/impressao/filaDeImpressao";
 
 /**
  * A impressora da cozinha.
@@ -38,6 +43,9 @@ function paraTela(impressora: {
   colunas: number;
   ativa: boolean;
   vias: number;
+  viaAgente: boolean;
+  tokenDoAgente: string | null;
+  agenteVistoEm: Date | null;
 }) {
   return {
     modo: impressora.modo,
@@ -47,6 +55,12 @@ function paraTela(impressora: {
     colunas: impressora.colunas,
     ativa: impressora.ativa,
     vias: impressora.vias,
+    viaAgente: impressora.viaAgente,
+    // O TOKEN NAO VOLTA, so se ele existe. Ele e mostrado uma unica vez, na
+    // hora de gerar: uma tela que o reexibe a cada visita transforma "quem
+    // pode abrir o painel" em "quem pode imprimir na loja para sempre".
+    temToken: Boolean(impressora.tokenDoAgente),
+    agenteVistoEm: impressora.agenteVistoEm,
   };
 }
 
@@ -134,6 +148,21 @@ export const testarImpressora = async (req: Request, res: Response) => {
     const destino = destinoDa(c);
     if (!destino) return res.status(400).json({ error: "Configuração incompleta." });
 
+    // O teste tem que percorrer o MESMO caminho da nota de verdade. Testar
+    // pelo envio direto enquanto a operacao usa o agente provaria uma coisa
+    // e deixaria a outra quebrada.
+    if (c.viaAgente) {
+      await enfileirarNota(prisma, {
+        tenantId: tenant.id,
+        orderId: null,
+        linhas: notaDeTeste(c.colunas),
+        destino,
+        vias: 1,
+        colunas: c.colunas,
+      });
+      return res.json({ ok: true, enfileirada: true });
+    }
+
     const resultado = await enviarParaImpressora(
       bytesDeVarias(notaDeTeste(c.colunas), 1),
       destino
@@ -154,7 +183,7 @@ export const testarImpressora = async (req: Request, res: Response) => {
 export async function imprimirPedidoDaLoja(
   tenantId: number,
   orderId: number
-): Promise<ResultadoDoEnvio & { semImpressora?: true }> {
+): Promise<ResultadoDoEnvio & { semImpressora?: true; enfileirada?: true }> {
   const impressora = await prisma.impressoraDaLoja.findUnique({ where: { tenantId } });
   if (!impressora || !impressora.ativa) {
     return { ok: false, erro: "Nenhuma impressora ativa cadastrada.", semImpressora: true };
@@ -168,10 +197,28 @@ export async function imprimirPedidoDaLoja(
   const pedido = await carregarPedidoParaNota(tenantId, orderId);
   if (!pedido) return { ok: false, erro: "Pedido não encontrado." };
 
-  return enviarParaImpressora(
-    bytesDeVarias(linhasDaNota(pedido, impressora.colunas), impressora.vias),
-    destino
-  );
+  const linhas = linhasDaNota(pedido, impressora.colunas);
+
+  // Com o agente ligado, este servidor NAO fala com a impressora: ele esta
+  // numa VPS e o endereco dela e da rede da loja. Grava na fila e volta; o
+  // agente do balcao busca e imprime.
+  //
+  // `enfileirada` existe para a tela nao mentir. "Impresso" e uma afirmacao
+  // sobre papel, e aqui ninguem viu papel nenhum — o maximo que se sabe e
+  // que a nota foi encaminhada.
+  if (impressora.viaAgente) {
+    await enfileirarNota(prisma, {
+      tenantId,
+      orderId,
+      linhas,
+      destino,
+      vias: impressora.vias,
+      colunas: impressora.colunas,
+    });
+    return { ok: true, enfileirada: true };
+  }
+
+  return enviarParaImpressora(bytesDeVarias(linhas, impressora.vias), destino);
 }
 
 export const imprimirPedido = async (req: Request, res: Response) => {
@@ -223,5 +270,54 @@ export const notaDoPedido = async (req: Request, res: Response) => {
   } catch (e) {
     console.error("Erro ao montar a nota:", e);
     return res.status(500).json({ error: "Erro ao montar a nota." });
+  }
+};
+
+
+/**
+ * Gera (ou troca) o token do agente desta loja.
+ *
+ * O token volta UMA VEZ, aqui. Depois disso o painel so informa que existe.
+ * Tela que reexibe segredo a qualquer momento transforma "quem consegue abrir
+ * o painel" em "quem pode imprimir nesta loja para sempre" — e quem perdeu o
+ * papel onde anotou prefere gerar outro a descobrir que qualquer um podia ler
+ * o dele.
+ *
+ * Gerar de novo INVALIDA o anterior na mesma hora: e assim que se tira o
+ * acesso de um computador que saiu da loja.
+ */
+export const gerarTokenDoAgenteDaLoja = async (req: Request, res: Response) => {
+  try {
+    const tenant = await tenantPorSlug(req.params.tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Estabelecimento não encontrado." });
+
+    const token = gerarTokenDoAgente();
+    await prisma.impressoraDaLoja.upsert({
+      where: { tenantId: tenant.id },
+      // Loja que ainda nao cadastrou impressora pode gerar o token antes:
+      // instalar o agente e configurar a impressora sao duas tarefas, e
+      // costumam acontecer em dias diferentes.
+      create: { tenantId: tenant.id, modo: "WINDOWS", tokenDoAgente: token },
+      update: { tokenDoAgente: token },
+    });
+
+    return res.json({ token });
+  } catch (e) {
+    console.error("Erro ao gerar o token do agente:", e);
+    return res.status(500).json({ error: "Erro ao gerar o token." });
+  }
+};
+
+/** Quantas notas esperam o agente, para a tela poder avisar antes de alguem
+ *  reclamar que o pedido nao saiu. */
+export const filaDaImpressora = async (req: Request, res: Response) => {
+  try {
+    const tenant = await tenantPorSlug(req.params.tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Estabelecimento não encontrado." });
+
+    return res.json(await situacaoDaFila(prisma, tenant.id));
+  } catch (e) {
+    console.error("Erro ao ler a fila de impressão:", e);
+    return res.status(500).json({ error: "Erro ao ler a fila." });
   }
 };
