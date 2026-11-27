@@ -1,0 +1,76 @@
+# ==============================================================================
+# O que roda na VPS: o banco e o backend. Nada mais.
+#
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# O nginx NAO esta aqui de proposito: ele atende todo o servidor, nao so este
+# projeto, e e quem guarda os certificados. Instalado no sistema, o certbot o
+# recarrega sozinho na renovacao.
+# ==============================================================================
+
+name: bevon
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: bevon-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # SEM `ports`. O banco so existe dentro da rede do compose, alcancavel
+    # pelo nome `postgres`. Publicar a 5432 na VPS seria entregar o banco a
+    # internet inteira: o Postgres aceita conexao de qualquer lugar e a unica
+    # porta seria a senha.
+
+  # Servico de uma tacada so: aplica as migracoes e sai. A `api` espera ele
+  # terminar antes de subir, entao nenhuma versao nova do codigo encontra um
+  # banco com o schema velho.
+  #
+  # Roda a partir da etapa de COMPILACAO da imagem, nao da final: o
+  # `prisma migrate deploy` precisa do CLI, que e devDependency e por isso nao
+  # existe na imagem que vai para producao.
+  migracao:
+    build:
+      context: .
+      target: compilacao
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: npx prisma migrate deploy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      target: execucao
+    container_name: bevon-api
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migracao:
+        condition: service_completed_successfully
+    # So no 127.0.0.1. Quem fala com a internet e o nginx; a porta do Node nao
+    # precisa estar exposta, e exposta ela daria acesso sem TLS ao mesmo
+    # backend.
+    ports:
+      - "127.0.0.1:9000:9000"
+    # Imagem nova vai para o S3. Isto serve as que ficaram em disco antes.
+    volumes:
+      - ./uploads:/app/uploads
+    # UMA INSTANCIA SO: o worker do iFood vive dentro do processo e dois
+    # fariam polling na mesma fila. Nada de `replicas` aqui.
+
+volumes:
+  pgdata:

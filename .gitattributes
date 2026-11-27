@@ -1,0 +1,13 @@
+# Script shell com CRLF nao executa em Linux: o erro que aparece e
+# "bad interpreter: /usr/bin/env bash^M", que nao parece com o problema.
+*.sh text eol=lf
+Dockerfile text eol=lf
+
+# MIGRATION .sql FICA DE FORA DESTA LISTA, DE PROPOSITO.
+#
+# O Prisma guarda no banco um checksum do conteudo de cada migration ja
+# aplicada e recusa rodar se o arquivo mudou ("migration was modified after it
+# was applied"). Trocar CRLF por LF muda o byte, muda o checksum, e trava o
+# `migrate deploy` em todo banco que ja tinha aquela migration — inclusive o
+# de producao. O jeito de o teste nao depender disso e ele normalizar a
+# quebra de linha na hora de comparar, que e o que ele faz.

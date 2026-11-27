@@ -169,6 +169,25 @@ const MIGRATIONS_DIR = path.join(REPO_ROOT, "prisma", "migrations");
 const MIGRACAO_LOTE = "20260827115615_estoque_lote";
 const MIGRACAO_NEGATIVO = "20260827121000_estoque_lote_negativo_virtual";
 
+/**
+ * Le a migration ja com a quebra de linha normalizada.
+ *
+ * O repositorio guarda esses .sql com LF, mas o Git no Windows costuma vir
+ * com core.autocrlf=true e grava CRLF em disco. As asercoes abaixo comparam
+ * o SQL byte a byte, entao sem isto o mesmo commit passa no Linux e falha no
+ * Windows — e falha reclamando de um texto que parece identico na tela.
+ *
+ * Normalizar aqui, e nao no arquivo, e de proposito: o Prisma guarda um
+ * checksum do conteudo de cada migration aplicada e recusa rodar se o byte
+ * mudar. Converter o arquivo travaria o `migrate deploy` em todo banco que
+ * ja tivesse aquela migration, producao inclusive.
+ */
+function lerMigracao(pasta: string): string {
+  return fs
+    .readFileSync(path.join(MIGRATIONS_DIR, pasta, "migration.sql"), "utf8")
+    .replace(/\r\n/g, "\n");
+}
+
 /** Nomes de pasta de migration, em ordem cronológica — o prefixo de
  * timestamp garante que ordem lexicográfica == ordem cronológica. */
 function todasAsMigrations(): string[] {
@@ -226,10 +245,7 @@ describe("migração para lote — passo de dados, contra um schema intermediár
       // asserção quebra e força uma atualização deliberada deste teste,
       // em vez de deixar o teste divergir em silêncio do que roda de
       // verdade em produção.
-      const sqlDaMigracaoLote = fs.readFileSync(
-        path.join(MIGRATIONS_DIR, MIGRACAO_LOTE, "migration.sql"),
-        "utf8"
-      );
+      const sqlDaMigracaoLote = lerMigracao(MIGRACAO_LOTE);
       expect(sqlDaMigracaoLote).toContain(
         'INSERT INTO "StockLote" ("tenantId","insumoId","quantidadeInicial","quantidade",\n' +
           '                         "custoUnitario","validade","semOrigem","created_at","updated_at")\n' +
@@ -238,10 +254,7 @@ describe("migração para lote — passo de dados, contra um schema intermediár
           'FROM "Stock" s\n' +
           "WHERE s.quantidade <> 0;"
       );
-      const sqlDoNegativo = fs.readFileSync(
-        path.join(MIGRATIONS_DIR, MIGRACAO_NEGATIVO, "migration.sql"),
-        "utf8"
-      );
+      const sqlDoNegativo = lerMigracao(MIGRACAO_NEGATIVO);
       expect(sqlDoNegativo).toContain(
         'UPDATE "StockLote"\n' +
           'SET "semOrigem" = true\n' +

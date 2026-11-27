@@ -2,8 +2,6 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import http from "http";
-import https from "https";
-import fs from "fs";
 import path from "path";
 import { Server } from "socket.io";
 
@@ -14,7 +12,6 @@ import adminRoutes from "./routes/painel-delivery/admin";
 import tenantRoutes from "./routes/tenantRouter";
 import productRoutes from "./routes/productRouter";
 import categoriesRouter from "./routes/categoriesRouter";
-import uploadRoutes from "./routes/upload";
 import orderRouter from "./routes/orderRouter";
 import addressRouter from "./routes/addressRouter";
 import auth from "./routes/auth";
@@ -25,15 +22,46 @@ import formaPagamentoRouter from "./routes/formaPagamentoRouter";
 import vendasRouter from "./routes/vendasRouter";
 import superAdminRoutes from "./routes/painel-adm/superAdmin";
 
+/**
+ * O servidor fala HTTP puro, numa porta alta, sempre — em desenvolvimento e em
+ * producao.
+ *
+ * QUEM TERMINA O TLS E O NGINX, e nao este processo. A versao anterior lia
+ * /etc/letsencrypt direto e escutava na 443, o que custava caro de tres
+ * maneiras:
+ *
+ *   - porta abaixo de 1024 exige root, entao o Node inteiro rodava como root;
+ *   - /etc/letsencrypt/live so e legivel por root, o que reforcava o item
+ *     acima;
+ *   - o dominio ficava escrito no codigo, e trocar de dominio virava deploy.
+ *
+ * Com o nginx na frente, o processo roda como usuario comum, numa porta que
+ * nao precisa de privilegio, e a renovacao do certificado acontece sem
+ * reiniciar o backend. O codigo deixa de saber em que dominio esta.
+ */
+
 const app = express();
 
-// Middlewares
+/**
+ * Atras de proxy: sem isto o Express enxerga o IP do nginx em toda requisicao
+ * — todo cliente vira 127.0.0.1 — e trata como http o que chegou por https.
+ * O `1` e a quantidade de proxies na frente: so o nginx.
+ */
+app.set("trust proxy", 1);
+
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+/**
+ * Imagem nova vai para o S3 (middlewares/upload.ts). Esta pasta serve o que
+ * ficou gravado em disco antes dessa mudanca: tirar a rota agora quebraria a
+ * foto de produto cadastrado la atras.
+ */
 app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
 
-// Rotas
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
 app.use("/admin", adminRoutes);
 app.use("/super-admin", superAdminRoutes);
 app.use(
@@ -51,114 +79,57 @@ app.use(
   vendasRouter
 );
 
-// Socket.io
-const ioConfig = {
+const servidor = http.createServer(app);
+
+const io = new Server(servidor, {
   cors: {
     origin: "*",
     methods: ["GET", "POST"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true,
   },
-};
+});
 
-// Criar uma variável global para o io
-let io: Server;
+const emProducao = process.env.NODE_ENV === "production";
 
-if (process.env.NODE_ENV === "production") {
-  // 🔐 SSL
-  const sslOptions = {
-    key: fs.readFileSync("/etc/letsencrypt/live/api.bevon.com.br/privkey.pem"),
-    cert: fs.readFileSync(
-      "/etc/letsencrypt/live/api.bevon.com.br/fullchain.pem"
-    ),
-  };
+io.on("connection", (socket) => {
+  console.log(`Socket conectado: ${socket.id}`);
 
-  // Servidor HTTPS
-  const httpsServer = https.createServer(sslOptions, app);
-  io = new Server(httpsServer, ioConfig);
-
-  io.on("connection", (socket) => {
-    console.log(`Socket conectado: ${socket.id}`);
-
-    socket.on("joinRoom", ({ tenantId }) => {
-      if (tenantId) {
-        socket.join(`tenant-${tenantId}`);
-        console.log(`Cliente ${socket.id} entrou na sala: tenant-${tenantId}`);
-        // Verificar se o socket está na sala
-        const rooms = Array.from(socket.rooms);
-        console.log(`Salas do socket ${socket.id}:`, rooms);
-      }
-    });
-
-    socket.on("disconnect", () => {
-      console.log(`Socket desconectado: ${socket.id}`);
-    });
-
-    // Adicionar listener para debug
-    socket.onAny((eventName, ...args) => {
-      console.log(`Evento recebido: ${eventName}`, args);
-    });
+  socket.on("joinRoom", ({ tenantId }) => {
+    if (!tenantId) return;
+    socket.join(`tenant-${tenantId}`);
+    console.log(`Cliente ${socket.id} entrou na sala: tenant-${tenantId}`);
   });
 
-  // Tornar o io disponível globalmente
-  app.set("socketio", io);
-
-  // Pedido do iFood chega por polling, nao por requisicao. O worker precisa
-  // do io para avisar o painel no mesmo evento que o canal proprio usa.
-  iniciarWorkerIfood(prisma, io);
-
-  httpsServer.listen(443, () => {
-    console.log("✅ HTTPS rodando em https://api.bevon.com.br");
+  socket.on("disconnect", () => {
+    console.log(`Socket desconectado: ${socket.id}`);
   });
 
-  // (Opcional) Servidor HTTP apenas redireciona para HTTPS
-  const httpApp = express();
-  httpApp.use((req, res) => {
-    res.redirect("https://" + req.headers.host + req.url);
-  });
-  http.createServer(httpApp).listen(80, () => {
-    console.log("🌐 HTTP redirecionando para HTTPS");
-  });
-} else {
-  // Ambiente de desenvolvimento
-  const serverPort: number = process.env.PORT
-    ? parseInt(process.env.PORT)
-    : 9000;
-
-  const httpServer = http.createServer(app);
-  io = new Server(httpServer, ioConfig);
-
-  io.on("connection", (socket) => {
-    console.log(`Socket conectado: ${socket.id}`);
-
-    socket.on("joinRoom", ({ tenantId }) => {
-      if (tenantId) {
-        socket.join(`tenant-${tenantId}`);
-        console.log(`Cliente ${socket.id} entrou na sala: tenant-${tenantId}`);
-        // Verificar se o socket está na sala
-        const rooms = Array.from(socket.rooms);
-        console.log(`Salas do socket ${socket.id}:`, rooms);
-      }
+  // Log de todo evento recebido: util para depurar, caro para deixar ligado em
+  // producao — o painel manda evento a cada acao, e isso enche o disco.
+  if (!emProducao) {
+    socket.onAny((evento, ...dados) => {
+      console.log(`Evento recebido: ${evento}`, dados);
     });
+  }
+});
 
-    socket.on("disconnect", () => {
-      console.log(`Socket desconectado: ${socket.id}`);
-    });
+app.set("socketio", io);
 
-    // Adicionar listener para debug
-    socket.onAny((eventName, ...args) => {
-      console.log(`Evento recebido: ${eventName}`, args);
-    });
-  });
+/**
+ * UMA INSTANCIA SO. O worker do iFood vive dentro deste processo, e dois
+ * processos fazendo polling na mesma fila disputam os mesmos eventos: os dois
+ * leem o pedido, um confirma o evento (acknowledgment) e o outro fica com a
+ * mao vazia. Por isso nada de PM2 em modo cluster nem replicas no compose.
+ */
+iniciarWorkerIfood(prisma, io);
 
-  // Tornar o io disponível globalmente
-  app.set("socketio", io);
+const porta = Number(process.env.PORT ?? 9000);
 
-  // Pedido do iFood chega por polling, nao por requisicao. O worker precisa
-  // do io para avisar o painel no mesmo evento que o canal proprio usa.
-  iniciarWorkerIfood(prisma, io);
-
-  httpServer.listen(serverPort, () => {
-    console.log(`🚀 Dev Server rodando em http://localhost:${serverPort}`);
-  });
-}
+servidor.listen(porta, () => {
+  console.log(
+    emProducao
+      ? `Servidor rodando na porta ${porta} (TLS no nginx)`
+      : `🚀 Dev Server rodando em http://localhost:${porta}`
+  );
+});
