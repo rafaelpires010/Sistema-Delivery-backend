@@ -2,6 +2,7 @@ import { Request, RequestHandler, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { createProductSchema, updateProductSchema } from "../schema/product";
 import { urlPublicaDaImagem } from "../lib/urlImagem";
+import { filtroDeEstoque } from "../services/estoque/estoqueFechaCardapio";
 
 const prisma = new PrismaClient();
 
@@ -51,35 +52,42 @@ export const getProductsByTenantActive: RequestHandler = async (
   try {
     const tenantSlug = req.params.tenantSlug;
 
-    // Buscar o tenant pelo slug
     const tenant = await prisma.tenant.findUnique({
       where: { slug: tenantSlug },
+      select: { id: true, estoqueFechaCardapio: true },
+    });
+
+    if (!tenant) {
+      res.status(404).send("Tenant nao encontrado");
+      return;
+    }
+
+    // A falta de insumo so esconde o produto se a loja mandou. `disponivel`
+    // segue sendo calculado e segue aparecendo no painel — aqui ele apenas
+    // deixa de ter voto. Ver services/estoque/estoqueFechaCardapio.
+    const semEstoqueFicaDeFora = filtroDeEstoque(tenant.estoqueFechaCardapio);
+
+    const products = await prisma.product.findMany({
+      where: {
+        id_tenant: tenant.id,
+        ativo: true,
+        isComplement: false, // Apenas produtos principais
+        ...semEstoqueFicaDeFora,
+      },
       include: {
-        products: {
-          where: {
-            ativo: true,
-            isComplement: false, // Apenas produtos principais
-            // Disponibilidade derivada do estoque, separada do `ativo`: o lojista
-            // pode ter o produto ligado, mas sem insumo para uma unidade ele nao
-            // sai da cozinha. Vender aqui geraria pedido que a loja nao entrega.
-            disponivel: true,
-          },
+        category: true,
+        complements: {
+          // Grupo desligado nao e oferecido. O painel sempre teve o
+          // interruptor, mas sem este `where` desligar nao tirava nada do
+          // cardapio — o cliente seguia vendo o grupo inteiro.
+          where: { ativo: true },
           include: {
-            category: true,
-            complements: {
-              // Grupo desligado nao e oferecido. O painel sempre teve o
-              // interruptor, mas sem este `where` desligar nao tirava nada do
-              // cardapio — o cliente seguia vendo o grupo inteiro.
-              where: { ativo: true },
+            items: {
+              // O adicional obedece a MESMA politica do produto. Separar os
+              // dois criaria o X-Bacon na vitrine sem a opcao bacon dentro.
+              where: { product: { ativo: true, ...semEstoqueFicaDeFora } },
               include: {
-                items: {
-                  // Adicional sem estoque nao pode ser oferecido: o cliente escolheria
-                  // um bacon que a cozinha nao tem.
-                  where: { product: { ativo: true, disponivel: true } },
-                  include: {
-                    product: true, // Inclui o produto vinculado ao complemento
-                  },
-                },
+                product: true, // Inclui o produto vinculado ao complemento
               },
             },
           },
@@ -87,11 +95,7 @@ export const getProductsByTenantActive: RequestHandler = async (
       },
     });
 
-    if (tenant) {
-      res.json(tenant.products);
-    } else {
-      res.status(404).send("Tenant não encontrado");
-    }
+    res.json(products);
   } catch (error) {
     console.error("Erro ao obter produtos:", error);
     res.status(500).send("Erro ao obter produtos");

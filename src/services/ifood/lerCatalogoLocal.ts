@@ -1,4 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
+import {
+  estoqueFechaCardapio,
+  vendavelAgora,
+} from "../estoque/estoqueFechaCardapio";
 
 /**
  * Lê o cardápio de um tenant no formato que a sincronização com o iFood usa.
@@ -8,9 +12,10 @@ import type { PrismaClient } from "@prisma/client";
  * 1. Produto com isComplement=true fica de fora dos itens. Ele existe para ser
  *    opção dentro de um grupo — mandar como item faria "Bacon" virar um prato
  *    na vitrine da loja.
- * 2. O `ativo` do produto sai combinado com `disponivel`: o lojista pode ter
- *    ligado o item, mas se o estoque nao da para uma unidade ele nao pode ser
- *    vendido, e o iFood so aceita um status por item.
+ * 2. O `ativo` do produto sai combinado com `disponivel` QUANDO a loja deixa o
+ *    estoque fechar o cardapio — o iFood so aceita um status por item, entao a
+ *    combinacao tem de acontecer aqui. Loja que nao usa o estoque como semaforo
+ *    manda so o `ativo`, e o item segue vendavel la como esta aqui.
  * 3. Categoria e produto inativos VÊM. Eles precisam ser enviados como
  *    UNAVAILABLE; omitir do envio não desativa nada no iFood, só deixa de
  *    atualizar algo que continua visível para o cliente.
@@ -63,6 +68,9 @@ export async function lerCatalogoLocal(
   prisma: PrismaClient,
   tenantId: number
 ): Promise<CategoriaLocalCatalogo[]> {
+  // Lido uma vez para o catalogo inteiro: a politica e da loja, nao do item.
+  const fecha = await estoqueFechaCardapio(prisma, tenantId);
+
   const categorias = await prisma.category.findMany({
     where: { id_tenant: tenantId },
     orderBy: { id: "asc" },
@@ -101,7 +109,7 @@ export async function lerCatalogoLocal(
       nome: p.nome,
       descricao: p.descricao,
       preco: p.preco,
-      ativo: p.ativo && p.disponivel,
+      ativo: vendavelAgora(p, fecha),
       img: p.img,
       ifoodItemId: p.ifoodItemId,
       ifoodImagePath: p.ifoodImagePath,
@@ -120,7 +128,7 @@ export async function lerCatalogoLocal(
             id: o.product.id,
             nome: o.product.nome,
             preco: o.product.preco,
-            ativo: o.product.ativo && o.product.disponivel,
+            ativo: vendavelAgora(o.product, fecha),
           },
         })),
       })),

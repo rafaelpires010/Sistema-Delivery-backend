@@ -137,6 +137,21 @@ model Tenant {
   main_color            String
   img                   String?
   ifoodMerchantId       String?               @unique
+
+  /// O estoque pode tirar produto do cardapio?
+  ///
+  /// `Product.disponivel` continua sendo calculado sempre: ele e o fato
+  /// ("da para fazer uma unidade com o que tem"). Esta coluna decide se esse
+  /// fato tem CONSEQUENCIA na vitrine.
+  ///
+  /// Existe porque as duas coisas tem confiabilidade diferente. O saldo e
+  /// contabilidade: ele atrasa, a contagem e semanal, o pao que ninguem deu
+  /// baixa nunca zera no papel. O cardapio e comercial e vale agora. Deixar o
+  /// saldo fechar a vitrine sozinho acopla um sinal que erra a uma consequencia
+  /// cara — loja aberta, comida na chapa, site vazio.
+  ///
+  /// Default `true` preserva o comportamento de quem ja depende dele.
+  estoqueFechaCardapio  Boolean               @default(true)
   created_at            DateTime              @default(now())
   updated_at            DateTime              @updatedAt
   tenantInfo            TenantInfo?           @relation("TenantInfoRelation")

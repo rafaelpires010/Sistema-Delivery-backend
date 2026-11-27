@@ -171,6 +171,7 @@ import {
 import {
   getReconciliacao,
   getAlertas,
+  definirEstoqueFechaCardapio,
 } from "../../controllers/estoqueSaudeController";
 import { exigirMembroDoTenant } from "../../middlewares/tenantMembership";
 import {
@@ -728,6 +729,15 @@ router.get(
   verifyJWT,
   exigirMembroDoTenant,
   getAlertas
+);
+
+// O estoque manda no cardapio? Decisao da loja, nao do saldo. PUT porque e um
+// unico valor idempotente — mandar duas vezes o mesmo `fechar` nao muda nada.
+router.put(
+  "/:tenantSlug/estoque/fecha-cardapio",
+  verifyJWT,
+  exigirMembroDoTenant,
+  definirEstoqueFechaCardapio
 );
 
 // ============================================================

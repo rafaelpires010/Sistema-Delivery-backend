@@ -30,7 +30,9 @@ async function main() {
   const prisma = new PrismaClient();
 
   try {
-    const tenants = await prisma.tenant.findMany({ select: { id: true, slug: true } });
+    const tenants = await prisma.tenant.findMany({
+      select: { id: true, slug: true, estoqueFechaCardapio: true },
+    });
 
     for (const tenant of tenants) {
       const insumos = await prisma.insumo.findMany({
@@ -66,13 +68,24 @@ async function main() {
       const porId = new Map(antes.map((p) => [p.id, p.disponivel]));
       const mudaram = depois.filter((p) => porId.get(p.id) !== p.disponivel);
 
+      // `disponivel` e calculado igual em qualquer loja; quem decide se ele
+      // esconde o produto e Tenant.estoqueFechaCardapio. O relato precisa
+      // dizer a verdade da loja, senao o log afirma que produto saiu do
+      // cardapio numa loja onde nada sai.
+      const fecha = tenant.estoqueFechaCardapio;
       console.log(
-        `${tenant.slug}: ${depois.length} produto(s) avaliado(s), ${mudaram.length} mudou/mudaram.`
+        `${tenant.slug}: ${depois.length} produto(s) avaliado(s), ${mudaram.length} mudou/mudaram.` +
+          (fecha ? "" : " (esta loja nao deixa o estoque fechar o cardapio)")
       );
       for (const p of mudaram) {
-        console.log(
-          `  ${p.nome}: ${p.disponivel ? "voltou ao cardapio" : "saiu do cardapio (sem insumo)"}`
-        );
+        const virou = p.disponivel
+          ? fecha
+            ? "voltou ao cardapio"
+            : "voltou a ter insumo"
+          : fecha
+          ? "saiu do cardapio (sem insumo)"
+          : "ficou sem insumo (segue no cardapio)";
+        console.log(`  ${p.nome}: ${virou}`);
       }
     }
   } finally {
