@@ -36,9 +36,27 @@ export const getRelatorioByData = async (req: Request, res: Response) => {
       ? (produtoId as string).split(",").map(Number)
       : undefined;
 
+    /**
+     * PEDIDO DE TESTE E PEDIDO CANCELADO NAO SAO FATURAMENTO.
+     *
+     * Este filtro nao existia, e o relatorio somava os dois. Na loja real
+     * isso dava R$ 468,60 de "faturamento" onde entraram R$ 69,90 — 6,7x,
+     * porque 7 dos 10 pedidos eram de teste e 2 estavam cancelados. Pedido
+     * de teste e o que mais engana: tem valor, status e data normais.
+     *
+     * O mesmo criterio vive em services/financeiro/recebimentos.ts
+     * (STATUS_CANCELADO), que e quem o Fluxo de Caixa usa. As duas telas
+     * precisam responder o mesmo numero para o mesmo mes.
+     */
+    const SO_VENDA_DE_VERDADE = {
+      isTest: false,
+      status: { not: "cancelled" },
+    };
+
     // Monta a query base
     const where = {
       id_tenant: tenant.id,
+      ...SO_VENDA_DE_VERDADE,
       ...(Object.keys(dateFilter).length > 0 && { dataHora_order: dateFilter }),
       ...(categoriaIds && {
         products: {
@@ -116,12 +134,12 @@ export const getRelatorioByData = async (req: Request, res: Response) => {
     const productStats = new Map();
     vendas.forEach((order) => {
       order.products.forEach((op) => {
-        if (!productStats.has(op.product.nome)) {
-          productStats.set(op.product.nome, { sales: 0, revenue: 0 });
+        if (!productStats.has(op.nome_produto)) {
+          productStats.set(op.nome_produto, { sales: 0, revenue: 0 });
         }
-        const stat = productStats.get(op.product.nome);
+        const stat = productStats.get(op.nome_produto);
         stat.sales += op.quantidade;
-        stat.revenue += op.quantidade * op.product.preco;
+        stat.revenue += op.quantidade * op.preco_produto;
       });
     });
     const topProducts = Array.from(productStats.entries())
@@ -160,6 +178,7 @@ export const getRelatorioByData = async (req: Request, res: Response) => {
       if (!productsByMonth[month])
         productsByMonth[month] = { produtos: new Set(), categorias: new Set() };
       order.products.forEach((op) => {
+        if (!op.product) return; // item de canal externo, sem produto local
         productsByMonth[month].produtos.add(op.product.id);
         productsByMonth[month].categorias.add(op.product.id_category);
       });
@@ -176,7 +195,8 @@ export const getRelatorioByData = async (req: Request, res: Response) => {
     const categoryStats = new Map();
     vendas.forEach((order) => {
       order.products.forEach((op) => {
-        const cat = op.product.category;
+        const cat = op.product?.category;
+        if (!cat) return; // item de canal externo, sem categoria local
         if (!categoryStats.has(cat.nome)) {
           categoryStats.set(cat.nome, { value: 0 });
         }
@@ -203,7 +223,8 @@ export const getRelatorioByData = async (req: Request, res: Response) => {
     const topCategoriesStats = new Map();
     vendas.forEach((order) => {
       order.products.forEach((op) => {
-        const cat = op.product.category;
+        const cat = op.product?.category;
+        if (!cat) return; // item de canal externo, sem categoria local
         if (!topCategoriesStats.has(cat.nome)) {
           topCategoriesStats.set(cat.nome, {
             produtos: new Set(),
@@ -212,9 +233,9 @@ export const getRelatorioByData = async (req: Request, res: Response) => {
           });
         }
         const stat = topCategoriesStats.get(cat.nome);
-        stat.produtos.add(op.product.id);
+        stat.produtos.add(op.product!.id);
         stat.vendas += op.quantidade;
-        stat.faturamento += op.quantidade * op.product.preco;
+        stat.faturamento += op.quantidade * op.preco_produto;
       });
     });
     const topCategories = Array.from(topCategoriesStats.entries())
@@ -294,8 +315,11 @@ export const getResumoRelatorio = async (req: Request, res: Response) => {
       dateFilter.lte = endDate;
     }
 
+    // Mesmo criterio do relatorio acima: teste e cancelado ficam de fora.
     const where = {
       id_tenant: tenant.id,
+      isTest: false,
+      status: { not: "cancelled" },
       ...(Object.keys(dateFilter).length > 0 && { dataHora_order: dateFilter }),
     };
 
@@ -333,12 +357,12 @@ export const getResumoRelatorio = async (req: Request, res: Response) => {
     const productStats = new Map();
     vendas.forEach((order) => {
       order.products.forEach((op) => {
-        if (!productStats.has(op.product.nome)) {
-          productStats.set(op.product.nome, { sales: 0, revenue: 0 });
+        if (!productStats.has(op.nome_produto)) {
+          productStats.set(op.nome_produto, { sales: 0, revenue: 0 });
         }
-        const stat = productStats.get(op.product.nome);
+        const stat = productStats.get(op.nome_produto);
         stat.sales += op.quantidade;
-        stat.revenue += op.quantidade * op.product.preco;
+        stat.revenue += op.quantidade * op.preco_produto;
       });
     });
     const topProducts = Array.from(productStats.entries())
@@ -455,36 +479,33 @@ export const getDashboardData = async (req: Request, res: Response) => {
     }));
 
     // Status dos pedidos
-    const statusColors = {
-      delivered: "#10b981",
-      preparing: "#3b82f6",
-      pending: "#f59e0b",
-      cancelled: "#ef4444",
-      cancelado: "#ef4444",
-      em_preparo: "#3b82f6",
-      entregue: "#10b981",
-      pendente: "#f59e0b",
-    };
-    const statusMap = {
-      Entregues: ["delivered", "entregue"],
-      "Em preparo": ["preparing", "em_preparo"],
-      Pendentes: ["pending", "pendente"],
-      Cancelados: ["cancelled", "cancelado"],
-    };
+    //
+    // O mapa anterior procurava "pending", que NAO e um status deste sistema —
+    // pendente aqui e `received` —, entao a fatia "Pendentes" era zero para
+    // sempre. Pior: `sent` e `pickup_completed` nao apareciam em bucket nenhum,
+    // e o grafico apresentava como distribuicao completa uma contagem que
+    // descartava pedidos em silencio.
+    //
+    // As duas pontas da esteira fecham no mesmo bucket de proposito: entrega
+    // termina em `delivered` e retirada em `pickup_completed`, e para quem le
+    // o painel as duas sao "concluido".
+    const buckets: { name: string; status: string[]; color: string }[] = [
+      { name: "Pendentes", status: ["received", "pending", "pendente"], color: "#f59e0b" },
+      { name: "Em preparo", status: ["preparing", "em_preparo"], color: "#3b82f6" },
+      { name: "Em entrega", status: ["sent"], color: "#f97316" },
+      { name: "Pronto p/ retirada", status: ["ready_for_pickup"], color: "#0ea5e9" },
+      { name: "Concluídos", status: ["delivered", "entregue", "pickup_completed"], color: "#10b981" },
+      { name: "Cancelados", status: ["cancelled", "cancelado"], color: "#ef4444" },
+    ];
+
     const orderStatusData = await Promise.all(
-      Object.entries(statusMap).map(async ([name, statusArr]) => {
-        const value = await prisma.order.count({
-          where: {
-            id_tenant: tenant.id,
-            status: { in: statusArr },
-          },
-        });
-        return {
-          name,
-          value,
-          color: statusColors[statusArr[0] as keyof typeof statusColors],
-        };
-      })
+      buckets.map(async ({ name, status, color }) => ({
+        name,
+        value: await prisma.order.count({
+          where: { id_tenant: tenant.id, status: { in: status } },
+        }),
+        color,
+      }))
     );
 
     // Recentes 5 pedidos

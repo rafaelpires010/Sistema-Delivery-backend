@@ -1,6 +1,7 @@
 import { Request, RequestHandler, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { createCampanhaSchema, updateCampanhaSchema } from "../schema/Campanha";
+import { urlPublicaDaImagem } from "../lib/urlImagem";
 
 const prisma = new PrismaClient();
 
@@ -88,7 +89,10 @@ export const createCampanha: RequestHandler = async (
 ) => {
   try {
     const { nome, cupomId, descricao } = req.body;
-    const img = (req.file as any)?.location; // URL do S3 fornecida pelo multer-s3
+    // `location` e a URL direta do S3, e o bucket e privado: responde 403
+    // para o cliente. Quem serve a imagem e o CloudFront.
+    const chaveDaImagem = (req.file as any)?.key;
+    const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
     const tenantSlug = req.params.tenantSlug;
 
     console.log("Recebido:", { nome, descricao, cupomId, img });
@@ -226,7 +230,10 @@ export const updateCampanha: RequestHandler = async (
   res: Response
 ) => {
   const { nome, descricao } = req.body;
-  const img = (req.file as any)?.location; // Caminho da imagem no S3
+  // `location` e a URL direta do S3, e o bucket e privado: responde 403
+  // para o cliente. Quem serve a imagem e o CloudFront.
+  const chaveDaImagem = (req.file as any)?.key;
+  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
   const campanhaId = parseInt(req.params.campanhaId, 10);
   const tenantSlug = req.params.tenantSlug;
 

@@ -27,6 +27,7 @@ import {
   getCategoryById,
   updateCategory,
   toggleCategoryStatus,
+  reordenarCategorias,
 } from "../../controllers/categoriesController";
 import upload from "../../middlewares/upload";
 import {
@@ -93,19 +94,26 @@ import {
   getComplementsGroupById,
   updateComplementsGroup,
   deleteComplementsGroup,
+  toggleComplementsGroupStatus,
+  definirProdutosDoGrupo,
 } from "../../controllers/complementsController";
 import {
   linkComplementToGroup,
   unlinkComplementFromGroup,
   getLinkedProducts,
+  definirPrecoDaOpcao,
 } from "../../controllers/complementController";
 import {
   listarInsumos,
   criarInsumo,
   atualizarInsumo,
+  excluirInsumo,
 } from "../../controllers/insumoController";
 import {
+  listarFichas,
   obterFicha,
+  obterFichaDeInsumo,
+  obterUsoDoInsumo,
   salvarFicha,
   salvarFichaDeInsumo,
 } from "../../controllers/fichaTecnicaController";
@@ -116,10 +124,67 @@ import {
   registrarProducao,
   listarMovimentos,
 } from "../../controllers/movimentoController";
+import { planejarCompra } from "../../controllers/compraController";
+import {
+  listarVendas,
+  registrarVenda,
+} from "../../controllers/balcaoController";
+import {
+  imprimirPedido,
+  notaDoPedido,
+  obterImpressora,
+  salvarImpressora,
+  testarImpressora,
+} from "../../controllers/impressoraController";
+import {
+  listarCompras,
+  obterCompra,
+  registrarCompra,
+} from "../../controllers/compraDeInsumosController";
+import {
+  custoDaFichaDoProduto,
+  custoDosProdutos,
+} from "../../controllers/custoDeProdutoController";
+import {
+  atualizarDespesaFixa,
+  atualizarLancamento,
+  criarCategoria,
+  criarDespesaFixa,
+  criarLancamento,
+  estornarConta,
+  excluirDespesaFixa,
+  excluirLancamento,
+  excluirRegra,
+  listarCategorias,
+  listarContas,
+  listarDespesasFixas,
+  listarRegras,
+  obterFluxo,
+  obterPrecificacao,
+  obterResultado,
+  pagarConta,
+  salvarParametrosDePreco,
+  salvarRegra,
+} from "../../controllers/financeiroController";
 import {
   getReconciliacao,
   getAlertas,
 } from "../../controllers/estoqueSaudeController";
+import { exigirMembroDoTenant } from "../../middlewares/tenantMembership";
+import {
+  sincronizarCardapioIfood,
+  obterIntegracaoIfood,
+  listarMerchantsDisponiveis,
+  vincularMerchantIfood,
+  desvincularMerchantIfood,
+  listarMotivosDeCancelamento,
+} from "../../controllers/ifoodController";
+import {
+  listarFornecedores,
+  criarFornecedor,
+  atualizarFornecedor,
+  excluirFornecedor,
+} from "../../controllers/fornecedorController";
 
 const router = Router();
 
@@ -167,6 +232,15 @@ router.put("/:tenantSlug/endereco/:tenantId", updateTenantEnder, verifyJWT);
 
 router.get("/:tenantSlug/categories", verifyJWT, getCategoriesByTenant);
 
+/* Antes de "/:categoryId": com a rota dinamica primeiro, "ordem" seria lido
+   como um id e cairia no handler errado. */
+router.put(
+  "/:tenantSlug/categories/ordem",
+  verifyJWT,
+  exigirMembroDoTenant,
+  reordenarCategorias
+);
+
 router.get("/:tenantSlug/categories/:categoryId", verifyJWT, getCategoryById);
 
 router.post(
@@ -195,6 +269,38 @@ router.put(
 
 // Rota para obter todos os pedidos de um tenant específico
 router.get("/:tenantSlug/orders", verifyJWT, getAllOrders);
+
+// Balcao: a venda nasce concluida e NAO entra na esteira acima. Exige membro
+// do tenant, nao so JWT — quem registra venda mexe no estoque e no caixa.
+router.post(
+  "/:tenantSlug/balcao/vendas",
+  verifyJWT,
+  exigirMembroDoTenant,
+  registrarVenda
+);
+router.get(
+  "/:tenantSlug/balcao/vendas",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarVendas
+);
+
+// A impressora da cozinha. Quem imprime e o SERVIDOR: o tablet do balcao so
+// enxerga as impressoras do tablet, nunca a termica da cozinha.
+router.get("/:tenantSlug/impressora", verifyJWT, exigirMembroDoTenant, obterImpressora);
+router.put("/:tenantSlug/impressora", verifyJWT, exigirMembroDoTenant, salvarImpressora);
+// Testa o que foi DIGITADO, antes de salvar: conferir o endereco com a
+// impressora na frente e o unico jeito honesto de saber que acertou.
+router.post("/:tenantSlug/impressora/teste", verifyJWT, exigirMembroDoTenant, testarImpressora);
+router.post(
+  "/:tenantSlug/pedidos/:orderId/imprimir",
+  verifyJWT,
+  exigirMembroDoTenant,
+  imprimirPedido
+);
+// A mesma nota em texto, para a tela mostrar e para o navegador imprimir
+// quando a loja ainda nao cadastrou impressora.
+router.get("/:tenantSlug/pedidos/:orderId/nota", verifyJWT, exigirMembroDoTenant, notaDoPedido);
 
 // Rota para criar um novo pedido para um tenant específico
 router.post("/:tenantSlug/order", verifyJWT, createOrder);
@@ -245,6 +351,22 @@ router.delete(
   verifyJWT,
   deleteComplementsGroup
 );
+// Mesmo formato de /products/:id/toggle-status e /categories/:id/toggle-status:
+// as tres coisas que o lojista liga e desliga respondem da mesma maneira.
+router.put(
+  "/:tenantSlug/groups/:groupId/toggle-status",
+  verifyJWT,
+  toggleComplementsGroupStatus
+);
+
+// Em QUAIS produtos o grupo e oferecido. Inverte a pergunta do lado do
+// produto: em vez de abrir doze lanches para marcar o mesmo grupo, marca-se
+// os doze aqui de uma vez. Substitui a lista inteira (`set`).
+router.put(
+  "/:tenantSlug/groups/:groupId/produtos",
+  verifyJWT,
+  definirProdutosDoGrupo
+);
 
 // Rotas para complementos
 router.post("/:tenantSlug/complements/link", verifyJWT, linkComplementToGroup);
@@ -256,6 +378,13 @@ router.delete(
 router.get(
   "/:tenantSlug/complements/:complementsId/products",
   getLinkedProducts
+);
+// O preco de uma opcao DENTRO de um grupo: R$ 8,00 avulso, R$ 0,00 no combo.
+// Mora na ligacao e nao no produto, por isso a rota e do par grupo+produto.
+router.put(
+  "/:tenantSlug/complements/:complementsId/products/:productId/preco",
+  verifyJWT,
+  definirPrecoDaOpcao
 );
 
 //Rotas Banner
@@ -340,29 +469,291 @@ router.put(
   toggleFormaPagamentoStatus
 );
 
+// Integracao iFood
+//
+// Disparo manual: sincronizar a cada alteracao de produto seria uma chamada
+// ao iFood a cada salvamento no painel, e o lojista edita varios itens em
+// sequencia. O botao deixa ele decidir quando o cardapio vai ao ar.
+router.post(
+  "/:tenantSlug/ifood/cardapio/sincronizar",
+  verifyJWT,
+  exigirMembroDoTenant,
+  sincronizarCardapioIfood
+);
+
+// Estado da integracao desta loja: credenciais do servidor, vinculo, situacao
+// da loja no iFood, cardapio publicado e pedidos recebidos.
+router.get(
+  "/:tenantSlug/ifood/integracao",
+  verifyJWT,
+  exigirMembroDoTenant,
+  obterIntegracaoIfood
+);
+
+// As lojas que as credenciais deste servidor alcancam — a lista de onde o
+// lojista escolhe a dele, em vez de digitar um UUID de cabeca.
+router.get(
+  "/:tenantSlug/ifood/merchants",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarMerchantsDisponiveis
+);
+
+router.put(
+  "/:tenantSlug/ifood/merchant",
+  verifyJWT,
+  exigirMembroDoTenant,
+  vincularMerchantIfood
+);
+
+router.delete(
+  "/:tenantSlug/ifood/merchant",
+  verifyJWT,
+  exigirMembroDoTenant,
+  desvincularMerchantIfood
+);
+
+router.get(
+  "/:tenantSlug/ifood/pedidos/:orderId/motivos-cancelamento",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarMotivosDeCancelamento
+);
+
 // Rotas Insumos (estoque)
-router.get("/:tenantSlug/insumos", verifyJWT, listarInsumos);
-router.post("/:tenantSlug/insumos", verifyJWT, criarInsumo);
-router.put("/:tenantSlug/insumos/:id", verifyJWT, atualizarInsumo);
+//
+// exigirMembroDoTenant vem DEPOIS do verifyJWT (que popula req.user) e
+// ANTES do controller. A ordem importa: com o middleware depois do
+// controller o Express responde antes de barrar — e a pendencia 2.3
+// registra quatro rotas de tenant abertas exatamente por isso.
+router.get(
+  "/:tenantSlug/insumos",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarInsumos
+);
+router.post(
+  "/:tenantSlug/insumos",
+  verifyJWT,
+  exigirMembroDoTenant,
+  criarInsumo
+);
+router.put(
+  "/:tenantSlug/insumos/:id",
+  verifyJWT,
+  exigirMembroDoTenant,
+  atualizarInsumo
+);
+// Excluir so vale para insumo sem historico: o controller recusa com 409 e
+// explica o motivo quando ha movimento no razao ou uso em receita de outro.
+router.delete(
+  "/:tenantSlug/insumos/:id",
+  verifyJWT,
+  exigirMembroDoTenant,
+  excluirInsumo
+);
 
 // Rotas Ficha Técnica (estoque)
-router.get("/:tenantSlug/products/:productId/ficha", verifyJWT, obterFicha);
-router.put("/:tenantSlug/products/:productId/ficha", verifyJWT, salvarFicha);
+/** Catalogo das receitas existentes, para copiar de uma para outra. */
+router.get("/:tenantSlug/fichas", verifyJWT, exigirMembroDoTenant, listarFichas);
+router.get(
+  "/:tenantSlug/products/:productId/ficha",
+  verifyJWT,
+  exigirMembroDoTenant,
+  obterFicha
+);
+router.put(
+  "/:tenantSlug/products/:productId/ficha",
+  verifyJWT,
+  exigirMembroDoTenant,
+  salvarFicha
+);
+router.get(
+  "/:tenantSlug/insumos/:insumoId/ficha",
+  verifyJWT,
+  exigirMembroDoTenant,
+  obterFichaDeInsumo
+);
 router.put(
   "/:tenantSlug/insumos/:insumoId/ficha",
   verifyJWT,
+  exigirMembroDoTenant,
   salvarFichaDeInsumo
+);
+// Busca reversa (leitura): em que receitas este insumo entra.
+router.get(
+  "/:tenantSlug/insumos/:insumoId/uso",
+  verifyJWT,
+  exigirMembroDoTenant,
+  obterUsoDoInsumo
 );
 
 // Rotas Movimentos de Estoque (entrada, perda, ajuste, produção e extrato)
-router.post("/:tenantSlug/estoque/entrada", verifyJWT, registrarEntrada);
-router.post("/:tenantSlug/estoque/perda", verifyJWT, registrarPerda);
-router.post("/:tenantSlug/estoque/ajuste", verifyJWT, registrarAjuste);
-router.post("/:tenantSlug/estoque/producao", verifyJWT, registrarProducao);
-router.get("/:tenantSlug/estoque/movimentos", verifyJWT, listarMovimentos);
+router.post(
+  "/:tenantSlug/estoque/entrada",
+  verifyJWT,
+  exigirMembroDoTenant,
+  registrarEntrada
+);
+router.post(
+  "/:tenantSlug/estoque/perda",
+  verifyJWT,
+  exigirMembroDoTenant,
+  registrarPerda
+);
+router.post(
+  "/:tenantSlug/estoque/ajuste",
+  verifyJWT,
+  exigirMembroDoTenant,
+  registrarAjuste
+);
+router.post(
+  "/:tenantSlug/estoque/producao",
+  verifyJWT,
+  exigirMembroDoTenant,
+  registrarProducao
+);
+router.get(
+  "/:tenantSlug/estoque/movimentos",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarMovimentos
+);
+
+// Rotas Fornecedores (estoque)
+router.get(
+  "/:tenantSlug/fornecedores",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarFornecedores
+);
+router.post(
+  "/:tenantSlug/fornecedores",
+  verifyJWT,
+  exigirMembroDoTenant,
+  criarFornecedor
+);
+router.put(
+  "/:tenantSlug/fornecedores/:id",
+  verifyJWT,
+  exigirMembroDoTenant,
+  atualizarFornecedor
+);
+router.delete(
+  "/:tenantSlug/fornecedores/:id",
+  verifyJWT,
+  exigirMembroDoTenant,
+  excluirFornecedor
+);
 
 // Rotas de Saúde do Estoque (reconciliação e alertas)
-router.get("/:tenantSlug/estoque/reconciliacao", verifyJWT, getReconciliacao);
-router.get("/:tenantSlug/estoque/alertas", verifyJWT, getAlertas);
+router.get(
+  "/:tenantSlug/estoque/reconciliacao",
+  verifyJWT,
+  exigirMembroDoTenant,
+  getReconciliacao
+);
+// Plano de compra: "quero produzir N de cada" vira "compre isto". POST
+// porque o plano vai no corpo — uma lista de produtos com quantidades nao
+// cabe em query string sem virar ilegivel.
+router.post(
+  "/:tenantSlug/estoque/plano-de-compra",
+  verifyJWT,
+  exigirMembroDoTenant,
+  planejarCompra
+);
+
+// Compras de insumo: a nota que chegou com a mercadoria. POST cria a compra
+// E as entradas de estoque na mesma transacao — duas rotas separadas
+// deixariam a nota gravada sem o estoque, ou o contrario.
+router.post(
+  "/:tenantSlug/estoque/compras",
+  verifyJWT,
+  exigirMembroDoTenant,
+  registrarCompra
+);
+router.get(
+  "/:tenantSlug/estoque/compras",
+  verifyJWT,
+  exigirMembroDoTenant,
+  listarCompras
+);
+router.get(
+  "/:tenantSlug/estoque/compras/:id",
+  verifyJWT,
+  exigirMembroDoTenant,
+  obterCompra
+);
+
+// Custo de cada produto pelos precos cadastrados nos insumos. GET porque nao
+// ha nada a enviar: a pergunta e sempre a mesma ("quanto custa cada item do
+// cardapio hoje") e a resposta muda sozinha quando o estoque muda.
+router.get(
+  "/:tenantSlug/estoque/custo-dos-produtos",
+  verifyJWT,
+  exigirMembroDoTenant,
+  custoDosProdutos
+);
+
+// O custo linha a linha da ficha de UM produto. Rota propria porque mandar o
+// detalhamento de todos na rota acima engordaria quarenta produtos de payload
+// para a tela que precisa de um.
+router.get(
+  "/:tenantSlug/estoque/custo-da-ficha/:productId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  custoDaFichaDoProduto
+);
+
+router.get(
+  "/:tenantSlug/estoque/alertas",
+  verifyJWT,
+  exigirMembroDoTenant,
+  getAlertas
+);
+
+// ============================================================
+// FINANCEIRO
+// ============================================================
+// Todas exigem membro do tenant: dinheiro da loja nao e dado de catalogo.
+const fin = [verifyJWT, exigirMembroDoTenant] as const;
+
+// Fluxo de caixa: realizado e previsto do periodo, ja juntando vendas,
+// compras de insumo, lancamentos e as ocorrencias das dividas fixas.
+router.get("/:tenantSlug/financeiro/fluxo", ...fin, obterFluxo);
+
+// Contas a pagar. A baixa aceita uma conta ja gravada OU uma ocorrencia de
+// divida fixa que ainda nao virou linha — e e ela que cria a linha.
+router.get("/:tenantSlug/financeiro/contas", ...fin, listarContas);
+router.post("/:tenantSlug/financeiro/contas/pagar", ...fin, pagarConta);
+router.post("/:tenantSlug/financeiro/contas/:id/estornar", ...fin, estornarConta);
+
+router.post("/:tenantSlug/financeiro/lancamentos", ...fin, criarLancamento);
+router.put("/:tenantSlug/financeiro/lancamentos/:id", ...fin, atualizarLancamento);
+router.delete("/:tenantSlug/financeiro/lancamentos/:id", ...fin, excluirLancamento);
+
+router.get("/:tenantSlug/financeiro/despesas-fixas", ...fin, listarDespesasFixas);
+router.post("/:tenantSlug/financeiro/despesas-fixas", ...fin, criarDespesaFixa);
+router.put("/:tenantSlug/financeiro/despesas-fixas/:id", ...fin, atualizarDespesaFixa);
+router.delete("/:tenantSlug/financeiro/despesas-fixas/:id", ...fin, excluirDespesaFixa);
+
+// Resultado (DRE): por COMPETENCIA, nao por caixa. Uma loja pode ter lucro
+// e nao ter dinheiro, e as duas telas existem para mostrar os dois numeros.
+router.get("/:tenantSlug/financeiro/resultado", ...fin, obterResultado);
+
+// Precificacao: custo variavel + rateio dos fixos + taxas + impostos +
+// margem desejada = preco sugerido. Os percentuais entram no DIVISOR; a
+// conta esta em services/financeiro/precificacao.ts.
+router.get("/:tenantSlug/financeiro/precificacao", ...fin, obterPrecificacao);
+router.put("/:tenantSlug/financeiro/precificacao/parametros", ...fin, salvarParametrosDePreco);
+
+router.get("/:tenantSlug/financeiro/categorias", ...fin, listarCategorias);
+router.post("/:tenantSlug/financeiro/categorias", ...fin, criarCategoria);
+
+// Prazo e taxa de cada canal e forma de pagamento: e o que faz a venda no
+// credito virar dinheiro no dia certo e pelo valor certo.
+router.get("/:tenantSlug/financeiro/recebimento", ...fin, listarRegras);
+router.put("/:tenantSlug/financeiro/recebimento", ...fin, salvarRegra);
+router.delete("/:tenantSlug/financeiro/recebimento/:id", ...fin, excluirRegra);
 
 export default router;

@@ -1,0 +1,257 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  Armazenamento e distribuicao das imagens de produto do cardapio.
+  Bucket S3 privado servido por CloudFront, com Block Public Access ligado.
+
+# Por que CloudFront e nao bucket publico:
+#
+# A imagem do cardapio e lida pelo navegador do cliente final, entao precisa ser
+# alcancavel sem credencial. Ha dois jeitos de fazer isso, e eles nao se
+# equivalem:
+#
+#   bucket publico  - qualquer um que descubra a URL le o bucket direto, sem
+#                     passar por cache, WAF ou restricao alguma. Cada leitura e
+#                     um GET cobrado no S3, e a transferencia de saida do S3 e
+#                     mais cara que a do CloudFront.
+#   CloudFront+OAC  - o bucket continua totalmente privado; so o CloudFront le,
+#                     e so a distribuicao identificada no SourceArn. As imagens
+#                     ficam em cache na borda, o que corta requisicao no S3 e
+#                     entrega mais rapido para o cliente.
+#
+# A documentacao da AWS trata OAC como a pratica recomendada e o OAI como legado.
+
+Parameters:
+  NomeDoProjeto:
+    Type: String
+    Default: bevon-delivery
+    Description: Prefixo dos nomes dos recursos. Somente minusculas, numeros e hifen.
+    AllowedPattern: "^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$"
+
+  DiasParaExpirarVersaoAntiga:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      Por quantos dias a versao anterior de uma imagem substituida continua
+      recuperavel. Depois disso ela e apagada e para de ser cobrada.
+
+Resources:
+  # Destino dos logs de acesso. Precisa existir antes do bucket de imagens.
+  BucketDeLogs:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${NomeDoProjeto}-imagens-logs-${AWS::AccountId}"
+      # Sem AccessControl: LogDeliveryWrite. Aquilo e ACL, e a AWS passou a
+      # criar bucket com BucketOwnerEnforced, que proibe ACL - a combinacao
+      # falha com "Bucket cannot have ACLs set". A entrega de log e liberada
+      # por politica de bucket (PoliticaDoBucketDeLogs), que e a forma atual
+      # e a recomendada na documentacao.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Log de acesso cresce para sempre e ninguem olha o de um ano atras.
+          - Id: expirar-logs-antigos
+            Status: Enabled
+            ExpirationInDays: 90
+
+  # Autoriza o servico de logging do S3 a escrever no bucket de logs.
+  #
+  # O ARN do bucket de origem e montado com !Sub em vez de !GetAtt de proposito:
+  # o bucket de imagens aponta para o de logs, e um !GetAtt de volta fecharia um
+  # ciclo que o CloudFormation recusa. O nome e deterministico, entao da para
+  # escrever o ARN sem referenciar o recurso.
+  PoliticaDoBucketDeLogs:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketDeLogs
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EntregaDeLogsDeAcesso
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: "s3:PutObject"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${NomeDoProjeto}-imagens-logs-${AWS::AccountId}/acesso-imagens/*"
+            Condition:
+              # Sem estas duas condicoes, o servico de logging de qualquer conta
+              # poderia escrever aqui - confused deputy.
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:s3:::${NomeDoProjeto}-imagens-${AWS::AccountId}"
+              StringEquals:
+                "aws:SourceAccount": !Ref "AWS::AccountId"
+
+  BucketDeImagens:
+    Type: AWS::S3::Bucket
+    # Retain porque apagar a stack nao pode levar junto as fotos do cardapio de
+    # todas as lojas. A remocao, se um dia for desejada, e deliberada e manual.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    # O S3 valida o destino de log na criacao do bucket. Sem a politica ja no
+    # lugar, a criacao falha por nao conseguir escrever no destino.
+    DependsOn: PoliticaDoBucketDeLogs
+    Properties:
+      BucketName: !Sub "${NomeDoProjeto}-imagens-${AWS::AccountId}"
+
+      # Nenhum caminho publico. O unico leitor e o CloudFront.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+      # SSE-S3 em vez de SSE-KMS: imagem de cardapio nao e dado sensivel, e o
+      # KMS cobraria por requisicao de descriptografia em cada leitura de cada
+      # cliente. A criptografia em repouso continua garantida.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+
+      # ACLs desligadas: o dono do bucket e dono de todo objeto, e o acesso e
+      # decidido so por politica. Evita a classe inteira de erro em que um
+      # upload com ACL errada expoe o objeto.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      LifecycleConfiguration:
+        Rules:
+          # Upload interrompido deixa partes cobradas que nao aparecem na
+          # listagem do bucket. E a causa classica de conta de S3 inexplicavel.
+          - Id: abortar-uploads-incompletos
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+          # Versionamento protege contra troca ou remocao acidental de foto,
+          # mas guardar toda versao antiga para sempre custa. Este e o meio
+          # termo: recuperavel por um tempo, depois descartada.
+          - Id: expirar-versoes-antigas
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: !Ref DiasParaExpirarVersaoAntiga
+
+      LoggingConfiguration:
+        DestinationBucketName: !Ref BucketDeLogs
+        LogFilePrefix: acesso-imagens/
+
+      CorsConfiguration:
+        CorsRules:
+          # GET e HEAD apenas. O upload nao passa pelo navegador: quem escreve
+          # e o backend Node, com credencial de IAM. Liberar PUT aqui abriria
+          # escrita direta do browser sem necessidade nenhuma.
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3600
+
+  ControleDeAcessoDoCloudFront:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${NomeDoProjeto}-imagens-oac"
+        Description: Acesso do CloudFront ao bucket privado de imagens
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  PoliticaDoBucketDeImagens:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketDeImagens
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Sem TLS nao le nem escreve. Vale para o CloudFront e para o backend.
+          - Sid: ExigirTls
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BucketDeImagens.Arn
+              - !Sub "${BucketDeImagens.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": false
+
+          # Leitura so pelo CloudFront, e so por ESTA distribuicao. Sem o
+          # SourceArn, qualquer distribuicao CloudFront de qualquer conta
+          # poderia usar o servico como intermediario para ler o bucket - o
+          # ataque de confused deputy.
+          - Sid: LeituraSomentePeloCloudFront
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: "s3:GetObject"
+            Resource: !Sub "${BucketDeImagens.Arn}/*"
+            Condition:
+              StringEquals:
+                "AWS:SourceArn": !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${DistribuicaoDeImagens}"
+
+  DistribuicaoDeImagens:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "Imagens de produto - ${NomeDoProjeto}"
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        # PriceClass_100 cobre America do Norte e Europa. Para publico no
+        # Brasil, PriceClass_All inclui a borda de Sao Paulo, que e o que
+        # importa aqui - custa mais por GB e entrega com menos latencia.
+        PriceClass: PriceClass_All
+
+        Origins:
+          - Id: bucket-de-imagens
+            # RegionalDomainName, nao o endpoint de site: OAC so funciona com
+            # o endpoint REST.
+            DomainName: !GetAtt BucketDeImagens.RegionalDomainName
+            OriginAccessControlId: !GetAtt ControleDeAcessoDoCloudFront.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+
+        DefaultCacheBehavior:
+          TargetOriginId: bucket-de-imagens
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Politicas gerenciadas pela AWS, por id fixo:
+          # CachingOptimized - cache longo, ideal para imagem que nao muda.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          # CORS-S3Origin - repassa os cabecalhos de CORS do bucket.
+          OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf
+
+Outputs:
+  NomeDoBucket:
+    Description: Valor para S3_BUCKET_NAME no .env do backend
+    Value: !Ref BucketDeImagens
+
+  DominioDoCloudFront:
+    Description: >-
+      Base das URLs publicas das imagens. O Product.img deve guardar
+      https://<este dominio>/<chave do objeto>
+    Value: !GetAtt DistribuicaoDeImagens.DomainName
+
+  BucketDeLogs:
+    Description: Destino dos logs de acesso ao bucket de imagens
+    Value: !Ref BucketDeLogs

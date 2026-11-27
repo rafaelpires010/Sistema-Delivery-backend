@@ -4,6 +4,12 @@ import { RequestHandler } from "express";
 
 const prisma = new PrismaClient();
 
+import {
+  lerPrecoNoGrupo,
+  precoDaOpcao,
+  temPrecoProprio,
+} from "../services/cardapio/precoDaOpcao";
+
 // Vincular produtos complementos a um grupo
 export const linkComplementToGroup: RequestHandler = async (
   req: Request,
@@ -222,5 +228,81 @@ export const getLinkedProducts: RequestHandler = async (
     res.status(500).json({ error: "Erro ao listar produtos vinculados" });
   } finally {
     await prisma.$disconnect();
+  }
+};
+
+/**
+ * Define (ou limpa) o preco de uma opcao DENTRO de um grupo.
+ *
+ * O mesmo produto pode custar R$ 8,00 avulso e R$ 0,00 dentro do combo. Por
+ * isso o preco mora na ligacao, e nao no produto — mudar aqui nao mexe no
+ * preco que o produto tem na aba dele.
+ *
+ * Corpo vazio, `null` ou "" LIMPAM o preco proprio e voltam a herdar. Zero
+ * NAO limpa: zero e um preco, e e o caso que esta rota existe para atender.
+ */
+export const definirPrecoDaOpcao: RequestHandler = async (
+  req: Request,
+  res: Response
+) => {
+  const complementsId = Number(req.params.complementsId);
+  const productId = Number(req.params.productId);
+
+  if (!Number.isInteger(complementsId) || !Number.isInteger(productId)) {
+    return res.status(400).json({ error: "Grupo ou produto inválido." });
+  }
+
+  const lido = lerPrecoNoGrupo(req.body?.precoNoGrupo);
+  if (!lido.ok) {
+    return res.status(400).json({
+      error:
+        "Preço inválido. Use um valor de 0 em diante, com até duas casas, ou deixe vazio para herdar o preço do produto.",
+    });
+  }
+
+  try {
+    const tenant = await prisma.tenant.findUnique({
+      where: { slug: req.params.tenantSlug },
+      select: { id: true },
+    });
+    if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
+
+    /**
+     * O tenant e checado pelo GRUPO, nao pelo produto: o grupo e que pertence
+     * a loja (`Complements.id_tenant`), e e por ele que um id de outra loja
+     * seria barrado. Buscar a ligacao sem este filtro deixaria qualquer
+     * usuario autenticado mexer no preco de um combo alheio.
+     */
+    const opcao = await prisma.complement.findFirst({
+      where: {
+        complementsId,
+        productId,
+        complements: { id_tenant: tenant.id },
+      },
+      include: { product: { select: { nome: true, preco: true } } },
+    });
+    if (!opcao) {
+      return res.status(404).json({ error: "Esta opção não existe neste grupo." });
+    }
+
+    const salvo = await prisma.complement.update({
+      where: { id: opcao.id },
+      data: { precoNoGrupo: lido.valor },
+      include: { product: { select: { nome: true, preco: true } } },
+    });
+
+    return res.status(200).json({
+      id: salvo.id,
+      complementsId: salvo.complementsId,
+      productId: salvo.productId,
+      precoNoGrupo: salvo.precoNoGrupo,
+      /** O preco que de fato vale, ja resolvido: a tela nao refaz a regra. */
+      precoEfetivo: precoDaOpcao(salvo),
+      herdado: !temPrecoProprio(salvo),
+      produto: { nome: salvo.product.nome, preco: salvo.product.preco },
+    });
+  } catch (e) {
+    console.error("[complemento] falha ao definir preço da opção:", e);
+    return res.status(500).json({ error: "Falha ao salvar o preço da opção." });
   }
 };

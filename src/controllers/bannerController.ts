@@ -1,4 +1,5 @@
 import { Request, RequestHandler, Response } from "express";
+import { urlPublicaDaImagem } from "../lib/urlImagem";
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
@@ -7,7 +8,10 @@ export const addBanner: RequestHandler = async (
   req: Request,
   res: Response
 ) => {
-  const img = (req.file as any)?.location; // URL da imagem provida pelo multer-s3
+  // `location` e a URL direta do S3, e o bucket e privado: responde 403
+  // para o cliente. Quem serve a imagem e o CloudFront.
+  const chaveDaImagem = (req.file as any)?.key;
+  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
 
   // Tenant slug fornecido como parâmetro da URL
   const tenantSlug = req.params.tenantSlug;

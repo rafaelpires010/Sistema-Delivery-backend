@@ -1,9 +1,12 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { prismaTest, limparEstoque } from "../test/db";
 import {
+  listarFichas,
   obterFicha,
   salvarFicha,
   salvarFichaDeInsumo,
+  obterUsoDoInsumo,
+  obterFichaDeInsumo,
 } from "./fichaTecnicaController";
 
 function mockRes() {
@@ -353,6 +356,276 @@ describe("fichaTecnicaController", () => {
 
       expect(res.statusCode).toBe(400);
       expect(res.body.error).toBe("rendimento deve ser maior que zero.");
+    });
+  });
+});
+
+describe("obterUsoDoInsumo", () => {
+  beforeEach(async () => {
+    await limparEstoque();
+  });
+
+  it("lista o produto e o insumo produzido que consomem o insumo", async () => {
+    const t = await montarTenant("test-uso-t1");
+    const produto = await montarProduto(t.id, "Pizza Calabresa");
+    const queijo = await montarInsumo(t.id, "Queijo");
+    const massa = await montarInsumo(t.id, "Massa recheada");
+
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: t.id,
+        productId: produto.id,
+        itens: { create: [{ insumoId: queijo.id, quantidade: "120" }] },
+      },
+    });
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: t.id,
+        insumoId: massa.id,
+        itens: { create: [{ insumoId: queijo.id, quantidade: "50" }] },
+      },
+    });
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: String(queijo.id) } };
+    const res = mockRes();
+    await obterUsoDoInsumo(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.usos).toEqual(
+      expect.arrayContaining([
+        { tipo: "PRODUTO", id: produto.id, nome: "Pizza Calabresa", quantidade: "120", ativo: true },
+        { tipo: "INSUMO", id: massa.id, nome: "Massa recheada", quantidade: "50", ativo: true },
+      ])
+    );
+  });
+
+  it("nao vaza a receita de outro tenant que usa um insumo de mesmo id", async () => {
+    const t1 = await montarTenant("test-uso-t1");
+    const t2 = await montarTenant("test-uso-t2");
+    const queijo = await montarInsumo(t1.id, "Queijo");
+    const produtoAlheio = await montarProduto(t2.id, "Pizza do vizinho");
+
+    // A ficha do t2 aponta para o insumo do t1: e o cenario que o filtro por
+    // tenant tem de barrar. Sem ele, consultar o queijo do t1 revelaria um
+    // produto que nao pertence a esse estabelecimento.
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: t2.id,
+        productId: produtoAlheio.id,
+        itens: { create: [{ insumoId: queijo.id, quantidade: "999" }] },
+      },
+    });
+
+    const req: any = { params: { tenantSlug: t1.slug, insumoId: String(queijo.id) } };
+    const res = mockRes();
+    await obterUsoDoInsumo(req, res);
+
+    expect(res.body.usos).toEqual([]);
+  });
+
+  it("devolve 404 quando o insumo nao existe no tenant", async () => {
+    const t = await montarTenant("test-uso-t1");
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: "999999" } };
+    const res = mockRes();
+    await obterUsoDoInsumo(req, res);
+
+    expect(res.statusCode).toBe(404);
+  });
+
+  // Guarda contra a forma tentadora (e errada) de escrever o 404 acima:
+  // "nenhum item encontrado -> 404". Um insumo recem-cadastrado, que ainda
+  // nao entra em receita nenhuma, e caso normal e responde 200 com [].
+  it("devolve 200 e lista vazia para insumo que existe mas nao e usado", async () => {
+    const t = await montarTenant("test-uso-t1");
+    const orfao = await montarInsumo(t.id, "Guardanapo");
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: String(orfao.id) } };
+    const res = mockRes();
+    await obterUsoDoInsumo(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.usos).toEqual([]);
+  });
+
+  // A deriva de status do §4.3 das pendencias (mesmo erro devolvendo 400
+  // numa rota, 404 noutra, 500 numa terceira) nao ganha mais uma rota:
+  // este controller ja usa 400 em id malformado (ver obterFicha).
+  it("recusa insumoId malformado com 400", async () => {
+    const t = await montarTenant("test-uso-t1");
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: "abc" } };
+    const res = mockRes();
+    await obterUsoDoInsumo(req, res);
+
+    expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("obterFichaDeInsumo", () => {
+  beforeEach(async () => {
+    await limparEstoque();
+  });
+
+  it("devolve a receita com nome e unidade de cada item, mais o rendimento", async () => {
+    const t = await montarTenant("test-fichains-t1");
+    const massa = await montarInsumo(t.id, "Massa");
+    const farinha = await montarInsumo(t.id, "Farinha");
+
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: t.id,
+        insumoId: massa.id,
+        rendimento: "1000",
+        itens: { create: [{ insumoId: farinha.id, quantidade: "600" }] },
+      },
+    });
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: String(massa.id) } };
+    const res = mockRes();
+    await obterFichaDeInsumo(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({
+      insumoId: massa.id,
+      rendimento: "1000",
+      itens: [
+        { insumoId: farinha.id, nome: "Farinha", unidadeBase: "g", quantidade: "600" },
+      ],
+    });
+  });
+
+  it("nao vaza a receita quando a ficha pertence a outro tenant", async () => {
+    const t1 = await montarTenant("test-fichains-t1");
+    const t2 = await montarTenant("test-fichains-t2");
+    const massa = await montarInsumo(t1.id, "Massa");
+    const segredo = await montarInsumo(t2.id, "Tempero secreto");
+
+    // Ficha do t2 apontando para o insumo do t1: sem o filtro por tenant na
+    // consulta da ficha, pedir a receita da Massa do t1 devolveria a receita
+    // que o t2 gravou.
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: t2.id,
+        insumoId: massa.id,
+        rendimento: "999",
+        itens: { create: [{ insumoId: segredo.id, quantidade: "42" }] },
+      },
+    });
+
+    const req: any = { params: { tenantSlug: t1.slug, insumoId: String(massa.id) } };
+    const res = mockRes();
+    await obterFichaDeInsumo(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.itens).toEqual([]);
+    expect(res.body.rendimento).toBe("1");
+  });
+
+  it("devolve 200 e receita vazia para insumo sem ficha de producao", async () => {
+    const t = await montarTenant("test-fichains-t1");
+    const comprado = await montarInsumo(t.id, "Farinha");
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: String(comprado.id) } };
+    const res = mockRes();
+    await obterFichaDeInsumo(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.itens).toEqual([]);
+  });
+
+  it("devolve 404 quando o insumo nao existe no tenant", async () => {
+    const t = await montarTenant("test-fichains-t1");
+
+    const req: any = { params: { tenantSlug: t.slug, insumoId: "999999" } };
+    const res = mockRes();
+    await obterFichaDeInsumo(req, res);
+
+    expect(res.statusCode).toBe(404);
+  });
+
+  /**
+   * O catalogo existe para copiar receita entre produtos parecidos. Ele e a
+   * unica lista que diz O QUE da para copiar, entao o que ele omite nao
+   * existe para quem usa a tela.
+   */
+  describe("listarFichas (catalogo para copiar)", () => {
+    it("lista produto e insumo com o numero de itens, em ordem alfabetica", async () => {
+      const t = await montarTenant("test-catalogo-t1");
+      const queijo = await montarInsumo(t.id, "Queijo");
+      const bacon = await montarInsumo(t.id, "Bacon");
+      const produto = await montarProduto(t.id, "Zebra Burger");
+      const produzido = await montarInsumo(t.id, "Blend");
+
+      await prismaTest.fichaTecnica.create({
+        data: {
+          tenantId: t.id,
+          productId: produto.id,
+          itens: { create: [{ insumoId: queijo.id, quantidade: "50" },
+                            { insumoId: bacon.id, quantidade: "20" }] },
+        },
+      });
+      await prismaTest.fichaTecnica.create({
+        data: {
+          tenantId: t.id,
+          insumoId: produzido.id,
+          rendimento: "120",
+          itens: { create: [{ insumoId: queijo.id, quantidade: "90" }] },
+        },
+      });
+
+      const res = mockRes();
+      await listarFichas({ params: { tenantSlug: t.slug } } as any, res);
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.map((l: any) => l.nome)).toEqual(["Blend", "Zebra Burger"]);
+
+      const blend = res.body.find((l: any) => l.nome === "Blend");
+      expect(blend).toMatchObject({
+        tipo: "INSUMO",
+        alvoId: produzido.id,
+        itens: 1,
+        rendimento: "120",
+      });
+      const burger = res.body.find((l: any) => l.nome === "Zebra Burger");
+      expect(burger).toMatchObject({ tipo: "PRODUTO", alvoId: produto.id, itens: 2 });
+    });
+
+    /** Escolher uma receita vazia levaria a pessoa a um caminho sem fim. */
+    it("omite ficha sem nenhum item", async () => {
+      const t = await montarTenant("test-catalogo-t2");
+      const produto = await montarProduto(t.id, "Vazio");
+      await prismaTest.fichaTecnica.create({
+        data: { tenantId: t.id, productId: produto.id },
+      });
+
+      const res = mockRes();
+      await listarFichas({ params: { tenantSlug: t.slug } } as any, res);
+      expect(res.body).toEqual([]);
+    });
+
+    it("nao mostra a receita de outro tenant", async () => {
+      const t1 = await montarTenant("test-catalogo-t3");
+      const t2 = await montarTenant("test-catalogo-t4");
+      const insumo = await montarInsumo(t2.id, "Alho");
+      const alheio = await montarProduto(t2.id, "Produto Alheio");
+      await prismaTest.fichaTecnica.create({
+        data: {
+          tenantId: t2.id,
+          productId: alheio.id,
+          itens: { create: [{ insumoId: insumo.id, quantidade: "1" }] },
+        },
+      });
+
+      const res = mockRes();
+      await listarFichas({ params: { tenantSlug: t1.slug } } as any, res);
+      expect(res.body).toEqual([]);
+    });
+
+    it("devolve 404 quando o tenant nao existe", async () => {
+      const res = mockRes();
+      await listarFichas({ params: { tenantSlug: "nao-existe" } } as any, res);
+      expect(res.statusCode).toBe(404);
     });
   });
 });

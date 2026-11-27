@@ -1,4 +1,5 @@
 import { Prisma, TipoMovimento } from "@prisma/client";
+import { recalcularDisponibilidade } from "./recalcularDisponibilidade";
 import { ordenarFefo, type LoteConsumivel } from "./ordenarFefo";
 
 export type MovimentoInput = {
@@ -6,7 +7,11 @@ export type MovimentoInput = {
   quantidade: Prisma.Decimal;      // COM SINAL: negativo = saída
   tipo: TipoMovimento;
   custoUnitario?: Prisma.Decimal;  // obrigatório quando cria lote
-  validade?: Date | null;          // só em entrada que cria lote
+  validade?: Date | null;
+  /** Quem forneceu esta remessa. So em entrada que cria lote — e FATO
+   *  historico do lote, nunca reescrito depois. A preferencia mutavel
+   *  mora em Insumo.fornecedorPadraoId e nao chega aqui. */
+  fornecedorId?: number | null;          // só em entrada que cria lote
   // Três estados, não dois — `null` é distinto de `undefined` aqui:
   //   número  -> aplica NAQUELE lote (estorno de venda com lote real);
   //   null    -> estorno de venda PRÉ-LOTE (a venda original tem loteId
@@ -16,6 +21,40 @@ export type MovimentoInput = {
   //   undefined -> sem alvo explícito, aplicarMovimentos decide o caminho
   //              (cria lote / vai ao virtual / consome FEFO).
   loteId?: number | null;
+  /**
+   * QUANDO O FATO ACONTECEU, quando isso não é "agora".
+   *
+   * Existe para a compra registrada com atraso: comprei sábado, lancei
+   * segunda. Sem isto a saída de caixa cai na segunda e o extrato mente
+   * sobre o dia em que a mercadoria chegou — o caixa lê `created_at`
+   * destas linhas (ver financeiro/carregarMovimentos) e não tem outra
+   * data para ler.
+   *
+   * SÓ MEXE NO CARIMBO, EM NADA MAIS. A ordem do razão é por `id`
+   * (sempre a de inserção), o FEFO é por validade, e o `saldoApos` é o
+   * saldo real no instante da gravação. Uma linha com data no passado
+   * não reescreve o passado: ela só diz a que dia pertence.
+   *
+   * `undefined` = agora, que é o caso de toda venda, perda e ajuste.
+   */
+  quando?: Date;
+};
+
+/**
+ * O que aconteceu com cada movimento da lista, na ORDEM DA ENTRADA.
+ *
+ * `entrada` é o mesmo objeto que o chamador passou — a identidade é o que
+ * liga o resultado à linha de origem, porque a função reordena a lista
+ * por insumo antes de aplicar (a ordem de trava é o que evita deadlock) e
+ * um índice numérico apontaria para outra linha.
+ *
+ * `loteId` é o lote CRIADO, quando o movimento cria lote. É isso que liga
+ * uma nota de compra ao razão: sem o elo, o documento e o estoque são
+ * dois registros paralelos que podem discordar sem ninguém notar.
+ */
+export type ResultadoDoMovimento = {
+  entrada: MovimentoInput;
+  loteId: number | null;
 };
 
 export type OrigemMovimento = {
@@ -98,31 +137,52 @@ export async function aplicarMovimentos(
   tx: Prisma.TransactionClient,
   movimentos: MovimentoInput[],
   origem: OrigemMovimento
-): Promise<void> {
+): Promise<ResultadoDoMovimento[]> {
   const ordenados = [...movimentos].sort((a, b) => a.insumoId - b.insumoId);
+  const resultados = new Map<MovimentoInput, number | null>();
 
   for (const mov of ordenados) {
     const { virtualId, lotes } = await travarLotesDoInsumo(
       tx, mov.insumoId, origem.tenantId
     );
 
+    let loteDoMovimento: number | null;
     if (mov.loteId === null) {
       // ANTES de `mov.loteId !== undefined` de propósito: `null` também
       // passa nesse teste (null !== undefined), e cairia no caminho 1 com
       // um loteId que não existe em `lotes`, estourando "lote null não
       // encontrado".
-      await aplicarReversaoSemLote(tx, mov, origem, virtualId);
+      loteDoMovimento = await aplicarReversaoSemLote(tx, mov, origem, virtualId);
     } else if (mov.loteId !== undefined) {
-      await aplicarEmLote(tx, mov, origem, mov.loteId, lotes);
+      loteDoMovimento = await aplicarEmLote(tx, mov, origem, mov.loteId, lotes);
     } else if (CRIA_LOTE.includes(mov.tipo)) {
-      await criarLoteEMovimento(tx, mov, origem);
+      loteDoMovimento = await criarLoteEMovimento(tx, mov, origem);
     } else if (mov.quantidade.greaterThan(0)) {
-      await aplicarEmLote(tx, mov, origem, virtualId, lotes);
+      loteDoMovimento = await aplicarEmLote(tx, mov, origem, virtualId, lotes);
     } else {
-      await consumirFefo(tx, mov, origem, virtualId, lotes);
+      loteDoMovimento = await consumirFefo(tx, mov, origem, virtualId, lotes);
     }
+    resultados.set(mov, loteDoMovimento);
     await recalcularAgregado(tx, mov.insumoId, origem.tenantId);
   }
+
+  // A disponibilidade dos produtos sai daqui de dentro, e nao de cada chamador.
+  // Enquanto era responsabilidade do call site, entrada de compra, perda e
+  // ajuste de inventario passavam sem recalcular — o insumo voltava e o produto
+  // continuava fora do cardapio. Aqui nao ha o que esquecer: todo movimento
+  // passa por esta funcao, e o recalculo vai na mesma transacao da baixa.
+  await recalcularDisponibilidade(
+    tx,
+    origem.tenantId,
+    [...new Set(ordenados.map((m) => m.insumoId))]
+  );
+
+  // Na ordem em que o CHAMADOR passou, não na de aplicação: quem chamou
+  // raciocina sobre a lista que escreveu.
+  return movimentos.map((entrada) => ({
+    entrada,
+    loteId: resultados.get(entrada) ?? null,
+  }));
 }
 
 /** INSERT ... ON CONFLICT DO NOTHING sobre o índice parcial. Atômico. */
@@ -181,7 +241,7 @@ export async function travarLotesDoInsumo(
 
 async function criarLoteEMovimento(
   tx: Prisma.TransactionClient, mov: MovimentoInput, origem: OrigemMovimento
-): Promise<void> {
+): Promise<number> {
   if (mov.custoUnitario === undefined) {
     throw new Error(
       `Movimento ${mov.tipo} no insumo ${mov.insumoId} exige custoUnitario.`
@@ -195,10 +255,15 @@ async function criarLoteEMovimento(
       quantidade: mov.quantidade,
       custoUnitario: mov.custoUnitario,
       validade: mov.validade ?? null,
+      fornecedorId: mov.fornecedorId ?? null,
       semOrigem: false,
+      // O lote nasce no dia da compra, como o movimento: um lote de hoje
+      // com um movimento de sábado seriam duas versões do mesmo fato.
+      ...(mov.quando ? { created_at: mov.quando } : {}),
     },
   });
   await gravarMovimento(tx, mov, origem, lote.id, mov.quantidade, mov.custoUnitario);
+  return lote.id;
 }
 
 /**
@@ -209,7 +274,7 @@ async function criarLoteEMovimento(
 async function aplicarEmLote(
   tx: Prisma.TransactionClient, mov: MovimentoInput,
   origem: OrigemMovimento, loteId: number, lotes: LoteConsumivel[]
-): Promise<void> {
+): Promise<number> {
   const lote = lotes.find((l) => l.id === loteId);
   if (!lote) {
     throw new Error(`Lote ${loteId} não encontrado ao aplicar movimento.`);
@@ -220,6 +285,7 @@ async function aplicarEmLote(
     data: { quantidade: lote.quantidade.add(mov.quantidade) },
   });
   await gravarMovimento(tx, mov, origem, loteId, mov.quantidade, custo);
+  return loteId;
 }
 
 /**
@@ -265,7 +331,7 @@ async function aplicarEmLote(
 async function aplicarReversaoSemLote(
   tx: Prisma.TransactionClient, mov: MovimentoInput,
   origem: OrigemMovimento, virtualId: number
-): Promise<void> {
+): Promise<null> {
   if (mov.quantidade.lessThanOrEqualTo(0)) {
     throw new Error(
       `Reversão sem lote (loteId null) exige quantidade positiva; ` +
@@ -282,6 +348,8 @@ async function aplicarReversaoSemLote(
   await gravarMovimento(
     tx, mov, origem, null, mov.quantidade, mov.custoUnitario ?? ZERO
   );
+  // Nenhum lote NOVO: o credito foi para o virtual, que ja existia.
+  return null;
 }
 
 /**
@@ -299,7 +367,7 @@ async function aplicarReversaoSemLote(
 async function consumirFefo(
   tx: Prisma.TransactionClient, mov: MovimentoInput, origem: OrigemMovimento,
   virtualId: number, travados: LoteConsumivel[]
-): Promise<void> {
+): Promise<null> {
   const deltas = new Map<number, Prisma.Decimal>();
   const custos = new Map<number, Prisma.Decimal>();
 
@@ -352,6 +420,8 @@ async function consumirFefo(
     });
     await gravarMovimento(tx, mov, origem, loteId, delta, custos.get(loteId)!);
   }
+  // Saida toca varios lotes e nao cria nenhum: nao ha um lote a devolver.
+  return null;
 }
 
 async function gravarMovimento(
@@ -374,6 +444,10 @@ async function gravarMovimento(
       orderId: origem.orderId,
       motivo: origem.motivo,
       userTenantId: origem.userTenantId,
+      // A data do FATO, quando nao e agora — ver MovimentoInput.quando.
+      // So o carimbo muda: `saldoApos` acima e o saldo real deste
+      // instante, e a ordem do razao continua sendo a de insercao.
+      ...(mov.quando ? { created_at: mov.quando } : {}),
     },
   });
 }

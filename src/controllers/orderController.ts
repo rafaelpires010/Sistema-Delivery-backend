@@ -4,8 +4,12 @@ import jwt from "jsonwebtoken";
 import { randomBytes } from "crypto";
 import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
 import { carregarFichas } from "../services/estoque/carregarFichas";
+import { somaDasOpcoes } from "../services/cardapio/precoDaOpcao";
 import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
 import { estornarPedido } from "../services/estoque/estornarPedido";
+import { ORIGEM_BALCAO } from "../services/balcao/vendaDeBalcao";
+import { notificarIfood } from "../services/ifood/notificarIfood";
+import { mudancaManualPermitida } from "../services/ifood/mudancaManual";
 
 const prisma = new PrismaClient();
 const GUEST_ORDER_SECRET =
@@ -69,8 +73,18 @@ export const getAllOrders = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Tenant não encontrado." });
     }
 
+    /**
+     * A ESTEIRA E DE DELIVERY: venda de balcao fica de fora.
+     *
+     * Ela nasce concluida — o cliente ja pagou e ja levou. Na esteira ficaria
+     * parada numa coluna para sempre, e no contador de "pedidos aguardando
+     * aceite" (que sai desta mesma lista) piscaria pedindo uma acao que nao
+     * existe. Quem precisa ver venda de balcao e a tela de Balcao; quem
+     * precisa do faturamento inteiro — caixa, relatorios — le `Order`
+     * direto e continua enxergando as duas origens.
+     */
     const orders = await prisma.order.findMany({
-      where: { id_tenant: tenant.id },
+      where: { id_tenant: tenant.id, origem: { not: ORIGEM_BALCAO } },
       include: {
         user: {
           select: {
@@ -395,12 +409,19 @@ export const createOrder = async (req: Request, res: Response) => {
           });
         }
 
-        // Soma o preço dos produtos complementos
-        const complementPrice = complements.reduce(
-          (sum, complement) => sum + complement.product.preco,
-          0
-        );
-        itemPrice += complementPrice;
+        /**
+         * O preco de uma opcao vem da LIGACAO, nao do produto.
+         *
+         * Antes isto somava `complement.product.preco` direto, e com isso um
+         * refrigerante incluso num combo era cobrado de novo aqui mesmo que
+         * a loja o tivesse zerado — o servidor cobraria o que a vitrine nao
+         * mostrou. `somaDasOpcoes` resolve a heranca num lugar so.
+         *
+         * Esta conta e a AUTORIDADE: o cliente manda os ids das opcoes, e os
+         * precos sao relidos do banco. O total do carrinho nunca e aceito
+         * como veio.
+         */
+        itemPrice += somaDasOpcoes(complements);
       }
 
       calculatedSubtotal += itemPrice * item.qt;
@@ -605,7 +626,7 @@ export const createOrder = async (req: Request, res: Response) => {
 
 export const updateOrderStatus = async (req: Request, res: Response) => {
   const { tenantSlug, orderId } = req.params; // ID do tenant e do pedido a ser atualizado
-  const { status } = req.body; // Novo status fornecido na requisição
+  const { status, cancellationCode, cancellationDescription } = req.body; // Novo status fornecido na requisição
 
   console.log("Dados recebidos para atualização do status do pedido:", {
     tenantSlug,
@@ -637,6 +658,18 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     }
 
     console.log("Pedido encontrado:", orderExists);
+
+    // A API do iFood nao oferece conclusao para pedido entregue pela loja;
+    // quem conclui e o iFood, e o CONCLUDED chega pelo polling. Permitir que
+    // o operador finalize aqui deixaria o nosso painel dizendo 'entregue'
+    // enquanto o Gestor de Pedidos mostra 'em rota', sem como reconciliar.
+    if (!mudancaManualPermitida(orderExists.origem, status)) {
+      return res.status(409).json({
+        error:
+          "Pedido do iFood e finalizado pelo proprio iFood. O status sera " +
+          "atualizado sozinho assim que eles concluirem a entrega.",
+      });
+    }
 
     const dataToUpdate: any = {
       status,
@@ -688,6 +721,20 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     );
 
     console.log("Status do pedido atualizado com sucesso:", updatedOrder);
+
+    // Depois do commit, pelo mesmo motivo do socket: so da para avisar o
+    // iFood de algo que ja e verdade no nosso banco. notificarIfood nao
+    // lanca — falha de rede com o iFood nao pode desfazer a acao que o
+    // operador acabou de tomar no painel. Pedido de outra origem sai sem
+    // fazer nada.
+    // O motivo vem do corpo porque so o operador sabe por que esta
+    // cancelando, e o iFood penaliza a loja por motivo errado. Quando
+    // nao vem, notificarIfood recusa o envio e registra - o cancelamento
+    // local acontece de qualquer forma.
+    const cancelamento = cancellationCode
+      ? { codigo: String(cancellationCode), descricao: cancellationDescription ? String(cancellationDescription) : undefined }
+      : undefined;
+    await notificarIfood(prisma, Number(orderId), cancelamento);
 
     res.status(200).json(updatedOrder);
   } catch (error) {

@@ -269,3 +269,204 @@ export const salvarFichaDeInsumo = async (req: Request, res: Response) => {
     return res.status(500).json({ error: "Erro ao salvar ficha de insumo." });
   }
 };
+
+type UsoDoInsumo = {
+  tipo: "PRODUTO" | "INSUMO";
+  id: number;
+  nome: string;
+  quantidade: string;
+  ativo: boolean;
+};
+
+/**
+ * Busca reversa: em que receitas este insumo entra.
+ *
+ * Uso DIRETO apenas. Se A entra em B e B entra no produto C, a lista de A
+ * traz B e nao C — transitivo exigiria explodir a arvore e a coluna
+ * "quantidade" deixaria de ter um significado unico (quantidade por que?).
+ * Quem quiser seguir a cadeia clica no insumo produzido.
+ */
+export const obterUsoDoInsumo = async (req: Request, res: Response) => {
+  try {
+  const { tenantSlug, insumoId } = req.params;
+
+  const iid = Number(insumoId);
+  if (!Number.isInteger(iid)) {
+    return res.status(400).json({ error: "insumoId inválido." });
+  }
+
+  const tenant = await tenantPorSlug(tenantSlug);
+  if (!tenant) return res.status(404).json({ error: "Tenant não encontrado." });
+
+  // Existencia do insumo e checada a parte, e nao inferida de "a busca nao
+  // achou item nenhum": um insumo real que nao entra em receita nenhuma tem
+  // de responder 200 com lista vazia, nao 404.
+  const insumoAlvo = await prisma.insumo.findFirst({
+    where: { id: iid, tenantId: tenant.id },
+  });
+  if (!insumoAlvo) return res.status(404).json({ error: "Insumo não encontrado." });
+
+  const itens = await prisma.fichaTecnicaItem.findMany({
+    where: {
+      insumoId: iid,
+      // Escopar pelo tenant DONO DA FICHA, nao pelo do insumo: uma ficha de
+      // outro estabelecimento pode apontar para este insumo, e o teste
+      // "nao vaza a receita de outro tenant" prova que sem isto ela aparece.
+      ficha: { tenantId: tenant.id },
+    },
+    include: { ficha: { include: { product: true, insumo: true } } },
+  });
+
+  const usos = itens.flatMap((item): UsoDoInsumo[] => {
+    const { product, insumo } = item.ficha;
+    // Uma ficha tem exatamente um dono (produto OU insumo). O `flatMap` com
+    // lista vazia cobre a ficha orfa que o ON DELETE SET NULL da migration
+    // ainda permite criar (pendencia 3.7): melhor omitir a linha do que
+    // renderizar um dono nulo.
+    if (product) {
+      return [{
+        tipo: "PRODUTO" as const,
+        id: product.id,
+        nome: product.nome,
+        quantidade: item.quantidade.toString(),
+        ativo: product.ativo,
+      }];
+    }
+    if (insumo) {
+      return [{
+        tipo: "INSUMO" as const,
+        id: insumo.id,
+        nome: insumo.nome,
+        quantidade: item.quantidade.toString(),
+        ativo: insumo.ativo,
+      }];
+    }
+    return [];
+  });
+
+  return res.json({ usos });
+  } catch (e) {
+    // Mesmo fallback dos outros handlers deste arquivo. Sem ele, uma falha
+    // inesperada do Prisma vira promise rejeitada sem dono no Express 4.
+    console.error("Erro ao obter uso do insumo:", e);
+    return res.status(500).json({ error: "Erro ao obter uso do insumo." });
+  }
+};
+
+/**
+ * Espelho de `obterFicha` para insumo produzido.
+ *
+ * A ausencia deste GET era a causa de tres limitacoes no painel: o aviso de
+ * "salvar substitui a receita as cegas", a impossibilidade de prever o
+ * consumo de uma fabricacao, e so descobrir que falta receita DEPOIS de
+ * submeter a producao.
+ */
+export const obterFichaDeInsumo = async (req: Request, res: Response) => {
+  try {
+    const { tenantSlug, insumoId } = req.params;
+
+    const iid = Number(insumoId);
+    if (!Number.isInteger(iid)) {
+      return res.status(400).json({ error: "insumoId inválido." });
+    }
+
+    const tenant = await tenantPorSlug(tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Tenant não encontrado." });
+
+    const insumo = await prisma.insumo.findFirst({
+      where: { id: iid, tenantId: tenant.id },
+    });
+    if (!insumo) return res.status(404).json({ error: "Insumo não encontrado." });
+
+    // O filtro por tenant NA FICHA e separado do filtro no insumo: uma ficha
+    // de outro tenant pode apontar para este insumo, e o teste "nao vaza a
+    // receita quando a ficha pertence a outro tenant" prova que sem ele a
+    // receita alheia aparece.
+    const ficha = await prisma.fichaTecnica.findFirst({
+      where: { tenantId: tenant.id, insumoId: iid },
+      include: { itens: { include: { insumo: true } } },
+    });
+
+    // Insumo sem receita nao e erro: e a resposta "nao da para produzir este
+    // aqui". Espelha `obterFicha`, que devolve itens vazios do mesmo jeito.
+    // O rendimento default 1 acompanha o default da coluna no schema.
+    if (!ficha) return res.json({ insumoId: iid, rendimento: "1", itens: [] });
+
+    return res.json({
+      insumoId: ficha.insumoId,
+      rendimento: ficha.rendimento.toString(),
+      itens: ficha.itens.map((i) => ({
+        insumoId: i.insumoId,
+        nome: i.insumo.nome,
+        unidadeBase: i.insumo.unidadeBase,
+        quantidade: i.quantidade.toString(),
+      })),
+    });
+  } catch (e) {
+    console.error("Erro ao obter ficha de insumo:", e);
+    return res.status(500).json({ error: "Erro ao obter ficha de insumo." });
+  }
+};
+
+/**
+ * Catalogo das receitas que existem, para COPIAR de uma para outra.
+ *
+ * Produtos parecidos tem receitas quase iguais — dois cheddar que diferem
+ * numa fatia de bacon. Remontar a segunda do zero e trabalho repetido que
+ * ainda erra: esquece-se um insumo, digita-se 90 onde era 120.
+ *
+ * SO DEVOLVE O QUE VALE COPIAR
+ *
+ * Ficha sem item nenhum fica de fora. Ela existe no banco (foi salva e
+ * esvaziada depois), mas oferece-la na lista seria um caminho que termina em
+ * nada: a pessoa escolhe, espera, e o rascunho continua vazio.
+ *
+ * O numero de itens vem junto porque e o que distingue duas receitas de nomes
+ * parecidos na hora de escolher.
+ */
+export const listarFichas = async (req: Request, res: Response) => {
+  try {
+    const tenant = await tenantPorSlug(req.params.tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Tenant não encontrado." });
+
+    const fichas = await prisma.fichaTecnica.findMany({
+      where: { tenantId: tenant.id },
+      include: {
+        product: { select: { id: true, nome: true, category: { select: { nome: true } } } },
+        insumo: { select: { id: true, nome: true, unidadeBase: true } },
+        _count: { select: { itens: true } },
+      },
+    });
+
+    const linhas = fichas
+      .filter((f) => f._count.itens > 0)
+      .map((f) =>
+        f.product
+          ? {
+              tipo: "PRODUTO" as const,
+              alvoId: f.product.id,
+              nome: f.product.nome,
+              contexto: f.product.category?.nome ?? null,
+              itens: f._count.itens,
+              rendimento: f.rendimento.toString(),
+            }
+          : f.insumo
+            ? {
+                tipo: "INSUMO" as const,
+                alvoId: f.insumo.id,
+                nome: f.insumo.nome,
+                contexto: f.insumo.unidadeBase,
+                itens: f._count.itens,
+                rendimento: f.rendimento.toString(),
+              }
+            : null
+      )
+      .filter((l): l is NonNullable<typeof l> => l !== null)
+      .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+
+    return res.json(linhas);
+  } catch (e) {
+    console.error("Erro ao listar fichas:", e);
+    return res.status(500).json({ error: "Erro ao listar as receitas." });
+  }
+};

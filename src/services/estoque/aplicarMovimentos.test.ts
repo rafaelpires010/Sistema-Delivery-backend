@@ -533,3 +533,127 @@ describe("stock_movement_pedido_unico não bloqueia movimentos manuais repetidos
     expect(stock.quantidade.toString()).toBe("980");
   });
 });
+
+/**
+ * As duas adicoes que a compra registrada em nota exigiu do razao: dizer
+ * QUANDO o fato aconteceu e devolver QUAL lote nasceu de cada linha.
+ */
+describe("data do fato e lote devolvido", () => {
+  beforeEach(async () => { await limparEstoque(); });
+
+  it("devolve o lote criado por cada entrada, na ordem da ENTRADA", async () => {
+    const { tenantId, queijoId } = await cenario();
+    const bacon = await prismaTest.insumo.create({
+      data: { tenantId, nome: "Bacon", unidadeBase: "g" },
+    });
+
+    // De proposito fora da ordem de insumoId: a funcao reordena por insumo
+    // para travar sempre na mesma sequencia, e o resultado precisa voltar
+    // na ordem em que o chamador escreveu.
+    const linhas = [
+      { insumoId: bacon.id, quantidade: D(2000), tipo: "ENTRADA_COMPRA" as const, custoUnitario: D("0.03") },
+      { insumoId: queijoId, quantidade: D(1000), tipo: "ENTRADA_COMPRA" as const, custoUnitario: D("0.05") },
+    ];
+    const resultado = await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, linhas, { tenantId }));
+
+    expect(resultado).toHaveLength(2);
+    expect(resultado[0].entrada).toBe(linhas[0]);
+    expect(resultado[1].entrada).toBe(linhas[1]);
+
+    const doBacon = await prismaTest.stockLote.findUniqueOrThrow({
+      where: { id: resultado[0].loteId! },
+    });
+    expect(doBacon.insumoId).toBe(bacon.id);
+    const doQueijo = await prismaTest.stockLote.findUniqueOrThrow({
+      where: { id: resultado[1].loteId! },
+    });
+    expect(doQueijo.insumoId).toBe(queijoId);
+  });
+
+  it("duas linhas do MESMO insumo viram dois lotes distintos", async () => {
+    const { tenantId, queijoId } = await cenario();
+    const linhas = [
+      { insumoId: queijoId, quantidade: D(1000), tipo: "ENTRADA_COMPRA" as const, custoUnitario: D("0.04") },
+      { insumoId: queijoId, quantidade: D(500), tipo: "ENTRADA_COMPRA" as const, custoUnitario: D("0.06") },
+    ];
+    const resultado = await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, linhas, { tenantId }));
+
+    expect(resultado[0].loteId).not.toBe(resultado[1].loteId);
+    expect(await saldoInsumo(queijoId)).toBe("1500");
+  });
+
+  it("saida nao cria lote: devolve null", async () => {
+    const { tenantId, queijoId } = await cenario();
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(1000),
+        tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05"),
+      }], { tenantId }));
+
+    const saida = [{ insumoId: queijoId, quantidade: D(-100), tipo: "PERDA" as const }];
+    const resultado = await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, saida, { tenantId, motivo: "quebra" }));
+    expect(resultado[0].loteId).toBeNull();
+  });
+
+  it("`quando` carimba o movimento no dia do FATO, nao no do registro", async () => {
+    const { tenantId, queijoId } = await cenario();
+    const sabado = new Date("2026-11-14T12:00:00.000Z");
+
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(1000),
+        tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05"), quando: sabado,
+      }], { tenantId }));
+
+    const mov = await prismaTest.stockMovement.findFirstOrThrow({
+      where: { insumoId: queijoId, tipo: "ENTRADA_COMPRA" },
+    });
+    expect(mov.created_at.toISOString()).toBe(sabado.toISOString());
+    // O lote nasce no mesmo dia: um lote de hoje com movimento de sabado
+    // seriam duas versoes do mesmo fato.
+    const lote = await prismaTest.stockLote.findUniqueOrThrow({
+      where: { id: mov.loteId! },
+    });
+    expect(lote.created_at.toISOString()).toBe(sabado.toISOString());
+  });
+
+  it("sem `quando`, o carimbo continua sendo agora", async () => {
+    const { tenantId, queijoId } = await cenario();
+    const antes = new Date();
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(1000),
+        tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05"),
+      }], { tenantId }));
+
+    const mov = await prismaTest.stockMovement.findFirstOrThrow({
+      where: { insumoId: queijoId, tipo: "ENTRADA_COMPRA" },
+    });
+    expect(mov.created_at.getTime()).toBeGreaterThanOrEqual(antes.getTime() - 1000);
+  });
+
+  it("a data no passado NAO reescreve o saldo: `saldoApos` e o do instante", async () => {
+    const { tenantId, queijoId } = await cenario();
+    // Primeiro uma entrada de hoje, depois uma datada de ontem.
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(1000),
+        tipo: "ENTRADA_COMPRA", custoUnitario: D("0.05"),
+      }], { tenantId }));
+    await prismaTest.$transaction((tx) =>
+      aplicarMovimentos(tx, [{
+        insumoId: queijoId, quantidade: D(500), tipo: "ENTRADA_COMPRA",
+        custoUnitario: D("0.06"), quando: new Date("2026-11-14T12:00:00.000Z"),
+      }], { tenantId }));
+
+    const movimentos = await prismaTest.stockMovement.findMany({
+      where: { insumoId: queijoId }, orderBy: { id: "asc" },
+    });
+    // A ordem do razao e a de insercao (id), nao a das datas.
+    expect(movimentos.map((m) => m.saldoApos.toString())).toEqual(["1000", "1500"]);
+    expect(await saldoInsumo(queijoId)).toBe("1500");
+  });
+});

@@ -63,8 +63,13 @@ model Order {
   shippingPrice    Float
   preco            Float
   subtotal         Float
+  taxaServico      Float           @default(0)
+  desconto         Float           @default(0)
   status           String
   origem           String // PDV01, PDV02, DELIVERY
+  isTest           Boolean         @default(false)
+  ifoodOrderId     String?         @unique
+  ifoodDisplayId   String?
   cupomId          Int?
   observacao       String?
   tempo_estimado   Int
@@ -85,8 +90,8 @@ model Order_Product {
   id            Int          @id @default(autoincrement())
   order         Order        @relation(fields: [id_order], references: [id])
   id_order      Int
-  product       Product      @relation(fields: [id_produto], references: [id])
-  id_produto    Int
+  product       Product?     @relation(fields: [id_produto], references: [id])
+  id_produto    Int?
   nome_produto  String
   preco_produto Float
   quantidade    Int
@@ -115,44 +120,53 @@ model OrderAddress {
 }
 
 model Order_User {
-  id       Int    @id @default(autoincrement())
+  id       Int     @id @default(autoincrement())
   nome     String
   telefone String
-  email    String
-  order    Order  @relation(fields: [orderId], references: [id])
-  orderId  Int    @unique
+  email    String?
+  order    Order   @relation(fields: [orderId], references: [id])
+  orderId  Int     @unique
 }
 
 model Tenant {
-  id                  Int                  @id @default(autoincrement())
-  slug                String               @unique
-  status              Boolean              @default(true)
-  OnClose             Boolean
-  nome                String
-  main_color          String
-  img                 String?
-  created_at          DateTime             @default(now())
-  updated_at          DateTime             @updatedAt
-  tenantInfo          TenantInfo?          @relation("TenantInfoRelation")
-  tenantFuncionamento TenantFuncionamento? @relation("TenantFuncionamentoRelation")
-  districts           District[]
-  products            Product[]
-  banners             Banner[]
-  Order               Order[]
-  Category            Category[]
-  users               UserTenant[]
-  zone                Zone?                @relation("TenantZoneRelation")
-  cupons              Cupons[]
-  campanhas           Campanhas[]
-  Venda               Venda[]
-  formasPagamento     formasPagamento[]
-  tenantsFaturamento  TenantsFaturamento?
-  complements         Complements[]
-  insumos             Insumo[]
-  fichasTecnicas      FichaTecnica[]
-  stocks              Stock[]
-  stockMovements      StockMovement[]
-  stockLotes          StockLote[]
+  id                    Int                   @id @default(autoincrement())
+  slug                  String                @unique
+  status                Boolean               @default(true)
+  OnClose               Boolean
+  nome                  String
+  main_color            String
+  img                   String?
+  ifoodMerchantId       String?               @unique
+  created_at            DateTime              @default(now())
+  updated_at            DateTime              @updatedAt
+  tenantInfo            TenantInfo?           @relation("TenantInfoRelation")
+  tenantFuncionamento   TenantFuncionamento?  @relation("TenantFuncionamentoRelation")
+  districts             District[]
+  products              Product[]
+  banners               Banner[]
+  Order                 Order[]
+  Category              Category[]
+  users                 UserTenant[]
+  zone                  Zone?                 @relation("TenantZoneRelation")
+  cupons                Cupons[]
+  campanhas             Campanhas[]
+  Venda                 Venda[]
+  formasPagamento       formasPagamento[]
+  tenantsFaturamento    TenantsFaturamento?
+  complements           Complements[]
+  insumos               Insumo[]
+  fichasTecnicas        FichaTecnica[]
+  stocks                Stock[]
+  stockMovements        StockMovement[]
+  stockLotes            StockLote[]
+  fornecedores          Fornecedor[]
+  compras               Compra[]
+  categoriasFinanceiras CategoriaFinanceira[]
+  despesasFixas         DespesaFixa[]
+  lancamentos           Lancamento[]
+  regrasDeRecebimento   RegraDeRecebimento[]
+  parametrosDePreco     ParametrosDePreco?
+  impressora            ImpressoraDaLoja?
 }
 
 model TenantInfo {
@@ -225,54 +239,117 @@ model TenantFuncionamento {
 }
 
 model Product {
-  id           Int             @id @default(autoincrement())
-  tenant       Tenant          @relation(fields: [id_tenant], references: [id])
-  id_tenant    Int
-  category     Category        @relation(fields: [id_category], references: [id])
-  id_category  Int
-  ativo        Boolean         @default(true)
-  nome         String
-  img          String?
-  preco        Float
-  descricao    String?
-  isComplement Boolean         @default(false) // <--- NOVO CAMPO
-  orders       Order_Product[]
-  complements  Complements[]
-  Complement   Complement[]
-  fichaTecnica FichaTecnica?
+  id                Int             @id @default(autoincrement())
+  tenant            Tenant          @relation(fields: [id_tenant], references: [id])
+  id_tenant         Int
+  category          Category        @relation(fields: [id_category], references: [id])
+  id_category       Int
+  ativo             Boolean         @default(true)
+  disponivel        Boolean         @default(true)
+  nome              String
+  img               String?
+  preco             Float
+  descricao         String?
+  ifoodItemId       String?
+  ifoodProductId    String?
+  ifoodImagePath    String?
+  ifoodImagemOrigem String?
+  isComplement      Boolean         @default(false) // <--- NOVO CAMPO
+  orders            Order_Product[]
+  complements       Complements[]
+  Complement        Complement[]
+  fichaTecnica      FichaTecnica?
 }
 
 model Complements {
-  id          Int          @id @default(autoincrement())
-  tenant      Tenant       @relation(fields: [id_tenant], references: [id])
-  id_tenant   Int
-  ativo       Boolean      @default(true)
-  nome        String
-  min_escolha Int?
-  max_escolha Int?
-  products    Product[]
-  items       Complement[]
+  id        Int     @id @default(autoincrement())
+  tenant    Tenant  @relation(fields: [id_tenant], references: [id])
+  id_tenant Int
+  ativo     Boolean @default(true)
+
+  // NOME e para o painel; TITULO e o que o cliente le.
+  //
+  // Sao textos diferentes porque servem a duas leituras: na lista do painel
+  // convem "Refrigerante lata", curto e ordenavel ao lado dos outros grupos;
+  // no cardapio o cliente precisa de uma instrucao — "Selecione o
+  // refrigerante". Forcar um texto so faz um dos dois lados ficar errado.
+  nome               String
+  /// `null` = nao personalizado, e ai vale o `nome`. Copiar o nome na criacao
+  /// pareceria equivalente, mas renomear o grupo depois deixaria o texto do
+  /// cliente congelado no nome antigo, sem ninguem notar.
+  titulo             String?
+  /// Quantas OPCOES DIFERENTES o cliente escolhe neste grupo.
+  min_escolha        Int?
+  max_escolha        Int?
+  /// Quantas vezes a MESMA opcao pode ser levada: 2 Coca-Colas iguais.
+  ///
+  /// E diferente de `max_escolha`, que conta opcoes distintas. Um grupo
+  /// "escolha ate 3 refrigerantes" com repeticao permite 3x Coca; sem
+  /// repeticao, exige tres sabores diferentes.
+  ///
+  /// `null` ou 1 = sem repeticao. O item (`Complement.max_escolha`) pode
+  /// sobrescrever caso um dia haja tela para isso; hoje o grupo e quem manda.
+  max_por_opcao      Int?
+  ifoodOptionGroupId String?
+  products           Product[]
+  items              Complement[]
 }
 
 model Complement {
-  id            Int             @id @default(autoincrement())
-  ativo         Boolean         @default(true)
+  id            Int     @id @default(autoincrement())
+  ativo         Boolean @default(true)
   complementsId Int
   productId     Int
   max_escolha   Int?
+  ifoodOptionId String?
+
+  /// O preco DESTA opcao DENTRO DESTE grupo.
+  ///
+  /// `null` = herda o preco do produto. E o padrao, e o que sempre foi: uma
+  /// lata de Coca que custa R$ 8,00 avulsa some R$ 8,00 ao escolhe-la.
+  ///
+  /// Qualquer valor, INCLUSIVE ZERO, substitui o preco do produto aqui. Zero
+  /// e o caso que motivou a coluna: a mesma lata, dentro do combo, ja esta
+  /// paga no preco do combo e nao pode somar de novo.
+  ///
+  /// NULO E ZERO SAO COISAS DIFERENTES, e e por isso que a coluna e opcional
+  /// em vez de ter `@default(0)`. Nulo diz "use o preco do produto" e
+  /// acompanha reajustes sozinho; zero diz "aqui nao se cobra" e nao muda
+  /// quando o produto encarece. Um default zero transformaria todo
+  /// complemento existente em brinde na migration.
+  ///
+  /// `Float` e nao `Decimal` de proposito: espelha `Product.preco`, que e a
+  /// coluna que esta sobrescreve, e todo o caminho de preco de pedido
+  /// (`Order.preco`, `Order_Product.preco_produto`) e Float neste schema.
+  /// Uma ilha de Decimal aqui so adicionaria conversao em cada uso sem
+  /// resolver o problema de fundo, que e o tipo do pedido inteiro.
+  precoNoGrupo  Float?
   complements   Complements     @relation(fields: [complementsId], references: [id], onDelete: Cascade)
   product       Product         @relation(fields: [productId], references: [id])
   orderProducts Order_Product[]
 }
 
 model Category {
-  id        Int       @id @default(autoincrement())
-  tenant    Tenant    @relation(fields: [id_tenant], references: [id])
-  id_tenant Int
-  ativo     Boolean   @default(true)
-  nome      String
-  img       String?
-  products  Product[]
+  id              Int     @id @default(autoincrement())
+  tenant          Tenant  @relation(fields: [id_tenant], references: [id])
+  id_tenant       Int
+  ativo           Boolean @default(true)
+  nome            String
+  img             String?
+  ifoodCategoryId String?
+
+  // Posicao no cardapio, decidida pelo lojista.
+  //
+  // Antes disto a listagem nao tinha `orderBy` nenhum: a ordem vinha do plano
+  // do Postgres e MUDAVA depois de qualquer UPDATE — o cardapio do cliente se
+  // reorganizava sozinho ao editar uma categoria. A vitrine contornava
+  // forcando "Destaques" em primeiro pelo NOME, que e uma regra que so
+  // funciona para uma loja.
+  ordem Int @default(0)
+
+  products Product[]
+
+  @@index([id_tenant, ordem])
 }
 
 model Banner {
@@ -413,62 +490,210 @@ enum TipoInsumo {
   REVENDA
 }
 
+enum StatusFornecedor {
+  ATIVO
+  INATIVO
+  PENDENTE
+}
+
 model Insumo {
-  id            Int      @id @default(autoincrement())
-  tenant        Tenant   @relation(fields: [tenantId], references: [id])
+  id            Int        @id @default(autoincrement())
+  tenant        Tenant     @relation(fields: [tenantId], references: [id])
   tenantId      Int
   nome          String
   unidadeBase   String
-  estoqueMinimo Decimal  @default(0) @db.Decimal(18, 6)
-  ativo         Boolean  @default(true)
-  created_at    DateTime @default(now())
-  updated_at    DateTime @updatedAt
+  estoqueMinimo Decimal    @default(0) @db.Decimal(18, 6)
+  ativo         Boolean    @default(true)
+  created_at    DateTime   @default(now())
+  updated_at    DateTime   @updatedAt
   tipo          TipoInsumo @default(MATERIA_PRIMA)
   codigo        String?
+
+  // PREFERENCIA, nao fato: so pre-preenche o formulario de entrada por
+  // compra. O fato de quem forneceu cada remessa mora em StockLote
+  // .fornecedorId. Guardar o fornecedor SO aqui faria trocar de fornecedor
+  // reescrever todas as compras passadas — a reescrita de historico que o
+  // trigger append-only existe para impedir.
+  fornecedorPadrao   Fornecedor? @relation("FornecedorPadrao", fields: [fornecedorPadraoId], references: [id], onDelete: SetNull)
+  fornecedorPadraoId Int?
+
+  // PREFERENCIA, nao fato — mesma natureza do fornecedorPadrao acima.
+  // Quantas unidades base vem na embalagem que voce costuma comprar: 1 kg de
+  // tomate que rende 6 unidades, uma peca de mussarela que rende 65 fatias.
+  // Serve para pre-preencher a entrada por compra e para documentar a
+  // conversao; o fator REAL de cada compra fica no movimento, porque a
+  // proxima peca pode render 60. Nulo = ainda nao informado, que e diferente
+  // de 1: 1 afirma "compro na unidade base", nulo nao afirma nada.
+  fatorConversaoPadrao Decimal? @db.Decimal(18, 6)
+
+  // DE QUE ESPECIE e este insumo: carnes, hortifruti, embalagens, limpeza.
+  //
+  // Nao confundir com `tipo`, que e outra pergunta: `tipo` diz como o insumo
+  // ENTRA NA OPERACAO (fabricamos, consumimos, revendemos) e governa calculo
+  // — ficha, fabricacao, disponibilidade. Este diz O QUE A COISA E, e serve
+  // para achar e agrupar: "cade os insumos de carne".
+  //
+  // String e nao enum de banco, e a lista e validada em codigo: a lista de
+  // especies muda com o tipo de loja (uma pizzaria quer "Massas", uma
+  // lanchonete nao), e trocar enum exige migration. Mesma escolha de
+  // Fornecedor.tipo, pela mesma razao.
+  //
+  // Nulo = nao classificado, que e diferente de "Outros": "Outros" e uma
+  // decisao ("nao se encaixa em nenhuma"), nulo e a ausencia dela.
+  categoria String?
+
+  // Como a embalagem se CHAMA: "engradado", "caixa", "peca", "fardo".
+  //
+  // Sozinho, o fator e um numero sem nome — "12" nao diz 12 do que, nem de
+  // que. Com o nome, a entrada por compra consegue dizer "1 engradado = 12
+  // un", que e a frase que o lojista reconhece da nota do fornecedor.
+  //
+  // PREFERENCIA, como o fator: a compra seguinte pode vir noutra embalagem.
+  embalagemNome String?
+
+  // EQUIVALENCIA DE CONSUMO: o nome da porcao com que a cozinha pensa este
+  // insumo, e quanto ela vale na unidade base. "1 fatia = 25 g".
+  //
+  // Diferente do fatorConversaoPadrao, que e sobre a COMPRA (quanto entra por
+  // embalagem), esta e sobre o CONSUMO (quanto sai por porcao). Uma mussarela
+  // comprada em peca de 3,5 kg e consumida em fatias de 25 g usa as duas, com
+  // numeros que nao tem relacao entre si.
+  //
+  // O saldo e a receita continuam SEMPRE em unidade base. Isto aqui e uma
+  // lente de leitura e digitacao, nao uma segunda unidade de estoque: assim a
+  // conversao nunca entra na aritmetica do saldo, onde um arredondamento
+  // repetido viraria divergencia.
+  //
+  // Os dois campos andam juntos — um sem o outro nao significa nada.
+  equivalenciaNome       String?
+  equivalenciaQuantidade Decimal? @db.Decimal(18, 6)
+
+  // PRECO DE CUSTO INFORMADO A MAO, por unidade base.
+  //
+  // O custo "de verdade" e a media ponderada dos lotes — o que a loja pagou
+  // de fato. Este campo e para antes disso existir: loja que ainda nao
+  // registrou compra nenhuma tem custo medio zero em tudo, e entao a Lista de
+  // Compras e a precificacao nao conseguem custear nada.
+  //
+  // NAO SUBSTITUI O CUSTO MEDIO, PREENCHE A LACUNA. Quando ha lote com saldo,
+  // o derivado vence: fato ganha de estimativa. Por isso quem le precisa
+  // saber a ORIGEM do numero, e nao so o numero.
+  //
+  // Nulo = nao informado, que e diferente de 0: zero afirmaria que o insumo
+  // sai de graca e faria o custo do produto parecer menor do que e.
+  custoInformado Decimal? @db.Decimal(18, 6)
 
   saldo         Stock?
   movimentos    StockMovement[]
   usadoEmFichas FichaTecnicaItem[]
   fichaPropria  FichaTecnica?      @relation("FichaDoInsumo")
   lotes         StockLote[]
+  compras       CompraItem[]
 
   @@unique([tenantId, nome])
   @@unique([tenantId, codigo])
   @@index([tenantId])
+  @@index([tenantId, categoria])
+}
+
+model Fornecedor {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  // Informacoes basicas
+  // codigo e MANUAL e opcional, nunca gerado: o "ID: FOR-001" do desenho e
+  // o que o usuario digita. Sequencial por tenant exigiria uma sequence por
+  // tenant ou um MAX()+1 sujeito a corrida, e nenhuma tela precisa que todo
+  // fornecedor tenha codigo.
+  codigo    String?
+  nome      String
+  cnpj      String?
+  // tipo tem lista fechada validada em codigo (fornecedorController), nao
+  // enum de banco: mudar a lista nao exige migration. categoria e texto
+  // livre — o formulario sugere as Category do tenant, mas fechar a lista
+  // no servidor acoplaria fornecedor ao catalogo de produtos.
+  tipo      String?
+  categoria String?
+  status    StatusFornecedor @default(ATIVO)
+
+  // Informacoes de contato
+  pessoaContato String
+  email         String
+  telefone      String
+  endereco      String?
+  cidade        String?
+  uf            String?
+
+  // Informacoes adicionais
+  condicoesPagamento String?
+  fornecedorDesde    DateTime?
+  observacoes        String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  lotes         StockLote[]
+  insumosPadrao Insumo[]     @relation("FornecedorPadrao")
+  lancamentos   Lancamento[]
+  compras       Compra[]
+
+  // codigo e cnpj sao opcionais e entram em unique: no Postgres NULL nao
+  // colide, mas "" colide. O controller normaliza vazio para NULL — ver
+  // lib/normalizarTexto.
+  @@unique([tenantId, nome])
+  @@unique([tenantId, codigo])
+  @@unique([tenantId, cnpj])
+  @@index([tenantId])
 }
 
 model StockLote {
-  id                Int       @id @default(autoincrement())
-  tenant            Tenant    @relation(fields: [tenantId], references: [id])
+  id                Int         @id @default(autoincrement())
+  tenant            Tenant      @relation(fields: [tenantId], references: [id])
   tenantId          Int
-  insumo            Insumo    @relation(fields: [insumoId], references: [id])
+  insumo            Insumo      @relation(fields: [insumoId], references: [id])
   insumoId          Int
-  quantidadeInicial Decimal   @default(0) @db.Decimal(18, 6)
-  quantidade        Decimal   @db.Decimal(18, 6)
-  custoUnitario     Decimal   @db.Decimal(18, 6)
+  quantidadeInicial Decimal     @default(0) @db.Decimal(18, 6)
+  quantidade        Decimal     @db.Decimal(18, 6)
+  custoUnitario     Decimal     @db.Decimal(18, 6)
   validade          DateTime?
-  semOrigem         Boolean   @default(false)
-  created_at        DateTime  @default(now())
-  updated_at        DateTime  @updatedAt
+  semOrigem         Boolean     @default(false)
+  // FATO: de quem veio ESTA remessa. Fica ao lado de custoUnitario e
+  // validade porque tem o mesmo tempo de vida — verdade sobre o lote.
+  //
+  // ON DELETE RESTRICT, nunca SET NULL. StockLote NAO tem trigger (ao
+  // contrario de StockMovement), entao um SET NULL aqui apagaria em
+  // silencio de quem veio a mercadoria, sem erro nenhum. E a mesma classe
+  // de armadilha das pendencias §4.12 e §4.15, com o agravante de que ali
+  // o trigger transforma o dano em erro e aqui nao haveria erro.
+  //
+  // Consequencia: fornecedor com lote nao pode ser excluido, so inativado.
+  fornecedor        Fornecedor? @relation(fields: [fornecedorId], references: [id], onDelete: Restrict)
+  fornecedorId      Int?
+  created_at        DateTime    @default(now())
+  updated_at        DateTime    @updatedAt
 
-  movimentos        StockMovement[]
+  movimentos   StockMovement[]
+  /// A linha de nota que criou este lote, quando veio de uma compra
+  /// registrada. Entrada avulsa e producao nao tem nota, e ficam sem.
+  itemDeCompra CompraItem?
 
   @@index([insumoId, validade, id])
   @@index([tenantId])
 }
 
 model FichaTecnica {
-  id         Int      @id @default(autoincrement())
-  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  id         Int                @id @default(autoincrement())
+  tenant     Tenant             @relation(fields: [tenantId], references: [id])
   tenantId   Int
-  product    Product? @relation(fields: [productId], references: [id])
-  productId  Int?     @unique
-  insumo     Insumo?  @relation("FichaDoInsumo", fields: [insumoId], references: [id])
-  insumoId   Int?     @unique
-  rendimento Decimal  @default(1) @db.Decimal(18, 6)
+  product    Product?           @relation(fields: [productId], references: [id])
+  productId  Int?               @unique
+  insumo     Insumo?            @relation("FichaDoInsumo", fields: [insumoId], references: [id])
+  insumoId   Int?               @unique
+  rendimento Decimal            @default(1) @db.Decimal(18, 6)
   itens      FichaTecnicaItem[]
-  created_at DateTime @default(now())
-  updated_at DateTime @updatedAt
+  created_at DateTime           @default(now())
+  updated_at DateTime           @updatedAt
 
   @@index([tenantId])
 }
@@ -544,4 +769,361 @@ model StockMovement {
   // antiga escaparia da nova — e conservar a antiga arrisca alguém ler o
   // schema, achar que ali é a proteção real, e reintroduzir este bug.
   @@index([tenantId, insumoId, created_at])
+}
+
+/// Uma compra de insumos: a nota que chegou junto com a mercadoria.
+///
+/// POR QUE A COMPRA EXISTE COMO DOCUMENTO
+///
+/// O razao de estoque ja registrava cada entrada, mas uma a uma: sete
+/// insumos comprados no mesmo atacado viravam sete linhas soltas no
+/// extrato, sem nada dizendo que eram a mesma ida ao mercado. Nao dava
+/// para reabrir "a compra do dia 16", conferir o total contra a nota, nem
+/// estornar a compra inteira — so cada pedaco dela.
+///
+/// O DOCUMENTO NAO E A FONTE DO SALDO. Quem manda no estoque continua
+/// sendo StockMovement; esta tabela guarda o que o razao nao tem lugar
+/// para guardar (a nota como unidade) e aponta para os lotes que ela
+/// criou. Se os dois discordarem, o razao esta certo.
+model Compra {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  /// O DIA DA COMPRA, nao o do registro. Date e nao timestamp: a nota diz
+  /// "16/11", nao "16/11 as 14h23". E esta data que vai para o carimbo dos
+  /// movimentos, e portanto para o caixa — comprei sabado e lancei segunda,
+  /// a saida e de sabado.
+  data DateTime @db.Date
+
+  /// De quem se comprou. Opcional porque compra de mercado nao tem
+  /// fornecedor cadastrado, e exigir um so faria inventarem "Diversos".
+  ///
+  /// Restrict pelo mesmo motivo de StockLote.fornecedor: SET NULL apagaria
+  /// em silencio de quem veio a mercadoria.
+  fornecedor   Fornecedor? @relation(fields: [fornecedorId], references: [id], onDelete: Restrict)
+  fornecedorId Int?
+
+  observacao String?
+
+  /// O total ESCRITO NA NOTA, quando a pessoa o digitou para conferir.
+  /// `null` = nao conferiu, que e diferente de "conferiu e deu zero". A
+  /// soma das linhas e outro numero, derivado; os dois existirem separados
+  /// e o que permite dizer "faltou R$ 4,30".
+  totalInformado Decimal? @db.Decimal(18, 2)
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  itens CompraItem[]
+
+  @@index([tenantId, data])
+}
+
+/// Uma linha da nota: quanto veio de um insumo e quanto se pagou por ela.
+model CompraItem {
+  id       Int    @id @default(autoincrement())
+  compra   Compra @relation(fields: [compraId], references: [id], onDelete: Cascade)
+  compraId Int
+
+  /// Restrict: o insumo nao pode sumir por baixo de uma compra ja lancada.
+  /// O cadastro de insumo ja recusa exclusao de quem tem movimento, e toda
+  /// linha daqui gerou um.
+  insumo   Insumo @relation(fields: [insumoId], references: [id], onDelete: Restrict)
+  insumoId Int
+
+  /// Nome copiado: o insumo pode ser renomeado depois, e a nota de novembro
+  /// precisa continuar dizendo o que estava escrito nela.
+  nomeInsumo String
+
+  /// Quantas embalagens foram compradas — "3 fardos", nao "36 latas".
+  quantidade Decimal @db.Decimal(18, 6)
+
+  /// Quanto vem em cada embalagem, na unidade base. FATO DESTA COMPRA: a
+  /// peca seguinte pode render outra coisa, e o cadastro do insumo guarda
+  /// so a preferencia que semeia o campo.
+  fatorConversao Decimal @db.Decimal(18, 6)
+
+  /// QUANTO SE PAGOU NESTA LINHA. E o numero que a pessoa digita, porque e
+  /// o que esta escrito na nota — o custo por grama e derivado dele, nunca
+  /// o contrario.
+  custoTotal Decimal @db.Decimal(18, 2)
+
+  /// custoTotal / (quantidade * fatorConversao), congelado no lancamento.
+  /// Guardado em vez de recalculado na leitura para que a nota antiga nao
+  /// mude de numero quando o arredondamento ou a conta mudarem.
+  custoUnitario Decimal @db.Decimal(18, 6)
+
+  validade DateTime? @db.Date
+
+  /// O LOTE QUE ESTA LINHA CRIOU. E o elo entre o documento e o razao: sem
+  /// ele, a nota e o estoque sao dois registros paralelos que podem
+  /// discordar sem ninguem notar. Unico porque um lote nasce de uma linha
+  /// so.
+  ///
+  /// SetNull e nao Restrict: nenhuma rota exclui lote hoje, e se um dia
+  /// alguma excluir, perder o elo e melhor que impedir a exclusao com uma
+  /// mensagem sobre uma tabela que o usuario nao conhece.
+  lote   StockLote? @relation(fields: [loteId], references: [id], onDelete: SetNull)
+  loteId Int?       @unique
+
+  @@index([compraId])
+  @@index([insumoId])
+}
+
+// ============================================================
+// FINANCEIRO
+// ============================================================
+
+/// Dinheiro entrando ou saindo. Um unico eixo para tudo que o caixa registra.
+enum TipoDeLancamento {
+  ENTRADA
+  SAIDA
+}
+
+/// Quem repassa o dinheiro de uma venda.
+///
+/// A distincao e o que faz o caixa nao mentir. Numa venda de PDV no cartao,
+/// quem repassa e a adquirente: o prazo e a taxa sao os da maquininha. Num
+/// pedido de iFood, quem recebe do cliente e repassa e o PROPRIO IFOOD, com o
+/// ciclo e a comissao dele — a forma de pagamento ali e so a informacao de
+/// como o cliente pagou o iFood, e nao diz nada sobre quando o dinheiro chega
+/// na loja. Por isso a regra do CANAL vence a da forma de pagamento.
+enum EscopoDeRecebimento {
+  CANAL
+  FORMA_PAGAMENTO
+}
+
+/// Em quanto tempo e com que desconto o dinheiro de uma venda chega.
+///
+/// `chave` e o valor de `Order.origem` quando escopo e CANAL ("IFOOD",
+/// "DELIVERY", "PDV01") e o id da forma de pagamento, como texto, quando e
+/// FORMA_PAGAMENTO. Texto nos dois casos porque `origem` e String livre no
+/// Order e nao ha enum para apontar.
+///
+/// Sem regra cadastrada o padrao e dinheiro na hora, sem taxa: e o
+/// comportamento que nao inventa nada: prazo 0 e taxa 0 descrevem exatamente
+/// uma venda em dinheiro, e e melhor um caixa otimista e EXPLICITO do que um
+/// numero que o sistema chutou.
+model RegraDeRecebimento {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  escopo EscopoDeRecebimento
+  chave  String
+
+  /// Dias entre a venda e o dinheiro na conta. 0 = na hora.
+  prazoDias      Int     @default(0)
+  /// Quanto do bruto fica pelo caminho, em pontos percentuais.
+  taxaPercentual Decimal @default(0) @db.Decimal(5, 2)
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@unique([tenantId, escopo, chave])
+  @@index([tenantId])
+}
+
+/// Para onde o dinheiro vai, ou de onde veio. Lista do lojista, nao fixa.
+model CategoriaFinanceira {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  nome  String
+  tipo  TipoDeLancamento
+  /// Inativa some dos formularios mas NAO some do historico: lancamento
+  /// antigo continua mostrando a categoria com que foi classificado.
+  ativo Boolean          @default(true)
+
+  created_at DateTime @default(now())
+
+  lancamentos   Lancamento[]
+  despesasFixas DespesaFixa[]
+
+  // Mesmo nome pode existir nos dois tipos ("Taxas" entra e sai).
+  @@unique([tenantId, tipo, nome])
+  @@index([tenantId, tipo])
+}
+
+/// Uma divida que se repete todo mes: aluguel, salario, internet, contador.
+///
+/// E um MOLDE, nao uma conta. As ocorrencias futuras nao existem como linha
+/// no banco — sao calculadas a partir daqui quando alguem olha o periodo.
+/// Materializar doze meses adiante criaria contas que ninguem pediu e que
+/// precisariam ser apagadas em cascata a cada edicao do valor; e um processo
+/// agendado para gerar o mes seria mais uma coisa para falhar em silencio.
+/// A ocorrencia so vira linha (Lancamento) quando alguem a PAGA ou a edita,
+/// e `@@unique([despesaFixaId, competencia])` no Lancamento impede que o
+/// mesmo mes seja materializado duas vezes.
+model DespesaFixa {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  nome        String
+  categoria   CategoriaFinanceira? @relation(fields: [categoriaId], references: [id], onDelete: SetNull)
+  categoriaId Int?
+
+  /// Valor ESPERADO. O que foi pago de fato fica no Lancamento, porque conta
+  /// de luz varia e a diferenca entre o previsto e o pago e justamente o que
+  /// a tela precisa poder mostrar.
+  valor Decimal @db.Decimal(18, 2)
+
+  /// Dia do mes do vencimento, 1 a 31. Mes que nao tem o dia 31 usa o
+  /// ultimo dia que tem — ver `ocorrenciasFixas`.
+  diaVencimento Int
+
+  /// Primeiro mes em que a despesa existe, e o ultimo (null = sem fim).
+  /// Datas, e nao um booleano "ativo" sozinho: desligar uma despesa nao pode
+  /// apagar os meses em que ela de fato existiu.
+  inicio DateTime  @db.Date
+  fim    DateTime? @db.Date
+
+  ativo      Boolean @default(true)
+  observacao String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  lancamentos Lancamento[]
+
+  @@index([tenantId, ativo])
+}
+
+/// Uma linha de dinheiro que a loja digitou.
+///
+/// NAO guarda venda nem compra de insumo. Essas duas ja estao gravadas em
+/// Order e StockMovement, com data, valor e fornecedor; copia-las para ca
+/// criaria duas verdades que divergem na primeira semana em que alguem
+/// corrigir uma e esquecer a outra. O fluxo de caixa LE as tres fontes e
+/// junta na leitura.
+///
+/// DUAS DATAS, E A DIFERENCA E O PRODUTO
+///
+/// `vencimento` e quando a conta e devida; `pagoEm` e quando o dinheiro
+/// mexeu. Com `pagoEm` nulo a linha e uma conta a pagar (ou a receber) e so
+/// aparece na PROJECAO. Preenchido, ela entra no caixa, na data em que o
+/// dinheiro saiu — que pode ser outro mes. Uma data so obrigaria a escolher
+/// entre responder "o que devo" e "o que tenho", e a tela precisa das duas.
+model Lancamento {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int
+
+  tipo      TipoDeLancamento
+  descricao String
+  valor     Decimal          @db.Decimal(18, 2)
+
+  vencimento DateTime  @db.Date
+  pagoEm     DateTime? @db.Date
+
+  categoria   CategoriaFinanceira? @relation(fields: [categoriaId], references: [id], onDelete: SetNull)
+  categoriaId Int?
+
+  /// De qual molde esta ocorrencia nasceu, e a que mes ela pertence.
+  /// `competencia` e sempre o dia 1 do mes da ocorrencia — e a chave que
+  /// impede pagar o aluguel de marco duas vezes.
+  despesaFixa   DespesaFixa? @relation(fields: [despesaFixaId], references: [id], onDelete: SetNull)
+  despesaFixaId Int?
+  competencia   DateTime?    @db.Date
+
+  fornecedor   Fornecedor? @relation(fields: [fornecedorId], references: [id], onDelete: SetNull)
+  fornecedorId Int?
+
+  observacao String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  // Duas linhas com despesaFixaId NULL nao colidem no Postgres, entao isto
+  // restringe exatamente o que precisa: uma ocorrencia por molde por mes.
+  @@unique([despesaFixaId, competencia])
+  @@index([tenantId, vencimento])
+  @@index([tenantId, pagoEm])
+}
+
+/// Com que conta a tela de Precificacao sugere preco.
+///
+/// POR QUE OS PERCENTUAIS SE SOMAM NO DIVISOR, E NAO NO CUSTO
+///
+/// Querer 20% de margem com 20% de custo fixo e 10% de taxa NAO e
+/// `custo x 1,5`. Somar percentuais ao custo e o erro de precificacao mais
+/// comum que existe, e ele erra sempre para menos: cada percentual incide
+/// sobre o PRECO, nao sobre o custo, e o preco ainda nao e conhecido quando
+/// a conta comeca. A forma certa resolve a circularidade:
+///
+///     preco = custo / (1 - fixos% - taxas% - impostos% - margem%)
+///
+/// Com 50% de percentuais, um custo de R$ 10 precisa virar R$ 20, e nao
+/// R$ 15. A diferenca e a loja inteira.
+///
+/// Se a soma chega a 100%, nao existe preco que feche — e a tela precisa
+/// dizer isso em vez de devolver um numero gigante ou negativo.
+/// A impressora da cozinha, por loja.
+///
+/// O TABLET NAO IMPRIME. No balcao a tela roda num tablet, e `window.print()`
+/// ali acha as impressoras do tablet — nunca a termica presa ao computador da
+/// cozinha. Quem imprime e o SERVIDOR, que roda na loja: o tablet so registra
+/// a venda, e a nota sai no papel certo sem ninguem tocar em nada.
+model ImpressoraDaLoja {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int    @unique
+
+  /// `REDE` = termica com IP propria, falando ESC/POS na porta 9100.
+  /// `WINDOWS` = termica instalada e COMPARTILHADA num computador; o servidor
+  /// manda os bytes para o caminho de rede dela, por exemplo PC-COZINHA\EPSON.
+  modo String
+
+  /// REDE: o IP (ou nome) da impressora. Vazio no modo WINDOWS.
+  host String?
+
+  /// REDE: a porta bruta. 9100 e o padrao de fato de toda termica com rede.
+  porta Int @default(9100)
+
+  /// WINDOWS: o caminho compartilhado da impressora, com as duas barras.
+  caminhoWindows String?
+
+  /// Colunas do papel: 32 numa bobina de 80mm com a letra grande, 24 numa de
+  /// 58mm. E a mesma conta que decide o tamanho da letra na nota.
+  colunas Int @default(32)
+
+  /// Desligada, nada e enviado e a tela volta a oferecer a impressao pelo
+  /// navegador. Serve para o dia em que a impressora quebra.
+  ativa Boolean @default(true)
+
+  /// Quantas vias saem de cada venda. Duas quando a cozinha fica num lugar e
+  /// o cliente leva a dele.
+  vias Int @default(1)
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+}
+
+model ParametrosDePreco {
+  id       Int    @id @default(autoincrement())
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  tenantId Int    @unique
+
+  /// Quanto do preco de venda deve sobrar como lucro, em pontos percentuais.
+  margemDesejada Decimal @default(20) @db.Decimal(5, 2)
+
+  /// Impostos sobre a venda, em pontos percentuais. Zero por padrao porque
+  /// chutar a aliquota de outra pessoa seria pior que deixar visivel e vazio.
+  impostoPercentual Decimal @default(0) @db.Decimal(5, 2)
+
+  /// Faturamento mensal usado para ratear os custos fixos.
+  /// `null` = usar o que foi MEDIDO no periodo. Existe para loja nova, que
+  /// ainda nao tem historico, e para quem quer precificar sobre a meta e nao
+  /// sobre o mes fraco que acabou de passar.
+  faturamentoBase Decimal? @db.Decimal(18, 2)
+
+  /// Taxa media de canal e pagamento, em pontos percentuais.
+  /// `null` = usar a medida nas vendas do periodo.
+  taxaMediaPercentual Decimal? @db.Decimal(5, 2)
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
 }

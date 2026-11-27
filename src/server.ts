@@ -7,6 +7,9 @@ import fs from "fs";
 import path from "path";
 import { Server } from "socket.io";
 
+import { prisma } from "./lib/prisma";
+import { iniciarWorkerIfood } from "./services/ifood/workerIfood";
+
 import adminRoutes from "./routes/painel-delivery/admin";
 import tenantRoutes from "./routes/tenantRouter";
 import productRoutes from "./routes/productRouter";
@@ -100,6 +103,10 @@ if (process.env.NODE_ENV === "production") {
   // Tornar o io disponível globalmente
   app.set("socketio", io);
 
+  // Pedido do iFood chega por polling, nao por requisicao. O worker precisa
+  // do io para avisar o painel no mesmo evento que o canal proprio usa.
+  iniciarWorkerIfood(prisma, io);
+
   httpsServer.listen(443, () => {
     console.log("✅ HTTPS rodando em https://api.bevon.com.br");
   });
@@ -146,6 +153,10 @@ if (process.env.NODE_ENV === "production") {
 
   // Tornar o io disponível globalmente
   app.set("socketio", io);
+
+  // Pedido do iFood chega por polling, nao por requisicao. O worker precisa
+  // do io para avisar o painel no mesmo evento que o canal proprio usa.
+  iniciarWorkerIfood(prisma, io);
 
   httpServer.listen(serverPort, () => {
     console.log(`🚀 Dev Server rodando em http://localhost:${serverPort}`);

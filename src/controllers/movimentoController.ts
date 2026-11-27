@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { aplicarMovimentos, travarLotesDoInsumo } from "../services/estoque/aplicarMovimentos";
+import { ExtendedRequest } from "../types/extended-request";
 
 /** `null` se `valor` não representar um decimal finito válido. */
 function parseDecimal(valor: unknown): Prisma.Decimal | null {
@@ -108,12 +109,20 @@ async function contexto(
 export const registrarEntrada = async (req: Request, res: Response) => {
   try {
     const { tenantSlug } = req.params;
-    const { insumoId, quantidade, fatorConversao, custoTotal, validade } = req.body as {
+    const {
+      insumoId,
+      quantidade,
+      fatorConversao,
+      custoTotal,
+      validade,
+      fornecedorId,
+    } = req.body as {
       insumoId?: unknown;
       quantidade?: unknown;
       fatorConversao?: unknown;
       custoTotal?: unknown;
       validade?: unknown;
+      fornecedorId?: unknown;
     };
 
     const qtdEmbalagem = parseDecimal(quantidade);
@@ -139,6 +148,28 @@ export const registrarEntrada = async (req: Request, res: Response) => {
     const ctx = await contexto(tenantSlug, parseId(insumoId));
     if ("erro" in ctx) return res.status(ctx.status).json({ error: ctx.erro });
 
+    // Fornecedor e opcional, mas se vier tem de ser deste tenant. Sem esta
+    // checagem um id de outro tenant entraria no lote e o historico de
+    // compras apontaria para fora. 400 e nao 403: e dado invalido no
+    // corpo, nao falta de acesso do chamador.
+    let fornecedorDoLote: number | null = null;
+    if (fornecedorId !== undefined && fornecedorId !== null) {
+      const idFornecedor = Number(fornecedorId);
+      if (!Number.isInteger(idFornecedor) || idFornecedor <= 0) {
+        return res.status(400).json({ error: "fornecedorId inválido." });
+      }
+      const fornecedor = await prisma.fornecedor.findFirst({
+        where: { id: idFornecedor, tenantId: ctx.tenant.id },
+        select: { id: true },
+      });
+      if (!fornecedor) {
+        return res
+          .status(400)
+          .json({ error: "Fornecedor não encontrado neste estabelecimento." });
+      }
+      fornecedorDoLote = fornecedor.id;
+    }
+
     const qtd = quantidadeDaEntrada(qtdEmbalagem, fator);
     const custoUnitario = custoTotalParsed.div(qtd);
 
@@ -152,9 +183,10 @@ export const registrarEntrada = async (req: Request, res: Response) => {
             tipo: "ENTRADA_COMPRA",
             custoUnitario,
             validade: validadeParsed.value,
+            fornecedorId: fornecedorDoLote,
           },
         ],
-        { tenantId: ctx.tenant.id }
+        { tenantId: ctx.tenant.id, userTenantId: (req as ExtendedRequest).userTenantId }
       )
     );
 
@@ -194,7 +226,7 @@ export const registrarPerda = async (req: Request, res: Response) => {
       aplicarMovimentos(
         tx,
         [{ insumoId: ctx.insumo.id, quantidade: qtd.negated(), tipo: "PERDA" }],
-        { tenantId: ctx.tenant.id, motivo: motivo.trim() }
+        { tenantId: ctx.tenant.id, userTenantId: (req as ExtendedRequest).userTenantId, motivo: motivo.trim() }
       )
     );
 
@@ -298,7 +330,7 @@ export const registrarAjuste = async (req: Request, res: Response) => {
               custoUnitario: custoMedioAtual,
             },
           ],
-          { tenantId: ctx.tenant.id, motivo: motivo.trim() }
+          { tenantId: ctx.tenant.id, userTenantId: (req as ExtendedRequest).userTenantId, motivo: motivo.trim() }
         );
         return { diferenca, aplicado: true as const };
       },
@@ -443,7 +475,7 @@ export const registrarProducao = async (req: Request, res: Response) => {
           custoUnitario,
         };
 
-        await aplicarMovimentos(tx, [...consumos, producao], { tenantId: ctx.tenant.id });
+        await aplicarMovimentos(tx, [...consumos, producao], { tenantId: ctx.tenant.id, userTenantId: (req as ExtendedRequest).userTenantId });
 
         return { custoUnitario, quantidadeProduzida: producao.quantidade };
       },

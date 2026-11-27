@@ -3,9 +3,42 @@ import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 
+/**
+ * Texto aparado, ou `null` quando nao ha nada util.
+ *
+ * O titulo do grupo e opcional: `null` quer dizer "nao personalizado, use o
+ * nome". Uma string vazia atravessaria o fallback e poria um cabecalho em
+ * branco no cardapio do cliente.
+ */
+/**
+ * Limite de repeticao da MESMA opcao.
+ *
+ * `null` e 1 significam a mesma coisa para quem le — "sem repeticao" — mas
+ * guardar `null` deixa o dado honesto: 1 afirmaria uma regra que ninguem
+ * escolheu, e e o valor que o grupo teria se o campo fosse obrigatorio.
+ * Valor invalido tambem cai em null, porque um limite que nao se entende nao
+ * pode virar um limite inventado.
+ */
+function repeticao(valor: unknown): number | null {
+  if (valor === null || valor === undefined || String(valor).trim() === "") {
+    return null;
+  }
+  const n = parseInt(String(valor), 10);
+  if (!Number.isInteger(n) || n <= 1) return null;
+  return n;
+}
+
+function textoOuNulo(valor: unknown): string | null {
+  if (valor === null || valor === undefined) return null;
+  const texto = String(valor).trim().slice(0, 80);
+  return texto === "" ? null : texto;
+}
+
 // Criar um novo grupo de complementos
 export const createComplementsGroup = async (req: Request, res: Response) => {
-  const { nome, min_escolha, max_escolha, ativo = true } = req.body;
+  const {
+    nome, titulo, min_escolha, max_escolha, max_por_opcao, ativo = true,
+  } = req.body;
   const tenantSlug = req.params.tenantSlug;
 
   if (!nome) {
@@ -29,8 +62,12 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
     const newComplementsGroup = await prisma.complements.create({
       data: {
         nome,
+        // Vazio vira `null`: null significa "use o nome", e string vazia
+        // deixaria o cliente lendo um titulo em branco.
+        titulo: textoOuNulo(titulo),
         min_escolha: min_escolha ? parseInt(min_escolha) : 0,
         max_escolha: max_escolha ? parseInt(max_escolha) : 1,
+        max_por_opcao: repeticao(max_por_opcao),
         ativo,
         tenant: {
           connect: {
@@ -120,12 +157,17 @@ export const getComplementsGroupById = async (req: Request, res: Response) => {
 // Atualizar um grupo de complementos
 export const updateComplementsGroup = async (req: Request, res: Response) => {
   const { groupId } = req.params;
-  const { nome, min_escolha, max_escolha, ativo } = req.body;
+  const { nome, titulo, min_escolha, max_escolha, max_por_opcao, ativo } = req.body;
 
   const dataToUpdate: any = {};
   if (nome) dataToUpdate.nome = nome;
+  // Presente (inclusive "") grava; ausente nao mexe. E assim que se LIMPA o
+  // titulo e volta a valer o nome.
+  if ("titulo" in req.body) dataToUpdate.titulo = textoOuNulo(titulo);
   if (min_escolha !== undefined)
     dataToUpdate.min_escolha = parseInt(min_escolha);
+  if ("max_por_opcao" in req.body)
+    dataToUpdate.max_por_opcao = repeticao(max_por_opcao);
   if (max_escolha !== undefined)
     dataToUpdate.max_escolha = parseInt(max_escolha);
   if (ativo !== undefined) dataToUpdate.ativo = ativo;
@@ -170,5 +212,171 @@ export const deleteComplementsGroup = async (req: Request, res: Response) => {
     res
       .status(500)
       .json({ error: "Erro ao deletar grupo de complementos", details: error });
+  }
+};
+
+/**
+ * Liga e desliga um grupo de complementos.
+ *
+ * O campo `ativo` existia na tabela desde o inicio e o painel ja mostrava um
+ * interruptor para ele, mas nenhuma rota o escrevia e nenhuma consulta o lia:
+ * o cardapio do cliente devolvia o grupo desligado do mesmo jeito. Esta rota
+ * fecha a metade da escrita; o `where` em getProductsByTenantActive fecha a
+ * da leitura. Sem as duas, desligar um grupo nao tira nada do cardapio.
+ */
+export const toggleComplementsGroupStatus = async (
+  req: Request,
+  res: Response
+) => {
+  const groupId = parseInt(req.params.groupId, 10);
+  const { tenantSlug } = req.params;
+
+  if (isNaN(groupId)) {
+    return res.status(400).json({ error: "ID do grupo invalido." });
+  }
+
+  try {
+    const tenant = await prisma.tenant.findUnique({
+      where: { slug: tenantSlug },
+    });
+
+    if (!tenant) {
+      return res.status(404).json({ error: "Tenant nao encontrado." });
+    }
+
+    // O filtro por id_tenant e o que impede uma loja de alternar o grupo de
+    // outra: so o id do grupo vem da URL, e ele e global.
+    const grupo = await prisma.complements.findFirst({
+      where: { id: groupId, id_tenant: tenant.id },
+    });
+
+    if (!grupo) {
+      return res.status(404).json({
+        error: "Grupo de complementos nao encontrado ou nao pertence ao tenant.",
+      });
+    }
+
+    const atualizado = await prisma.complements.update({
+      where: { id: groupId },
+      data: { ativo: !grupo.ativo },
+    });
+
+    return res.status(200).json(atualizado);
+  } catch (error) {
+    console.error("Erro ao alternar status do grupo de complementos:", error);
+    return res.status(500).json({
+      error: "Erro ao alternar status do grupo de complementos",
+      details: error,
+    });
+  }
+};
+
+/**
+ * Em QUAIS PRODUTOS este grupo e oferecido.
+ *
+ * O vinculo entre grupo e produto sempre existiu, mas so era editavel pelo
+ * lado do produto: para por "Escolha seu molho" em doze lanches era preciso
+ * abrir doze produtos, um a um, e marcar o grupo em cada. Esta rota inverte
+ * a pergunta — "quem oferece este grupo?" — e resolve os doze de uma vez.
+ *
+ * SUBSTITUI A LISTA INTEIRA (`set`), nao acrescenta.
+ *
+ * E o que casa com a tela: um dialogo de caixas marcadas mostra o estado
+ * completo, e salvar significa "e isto". Um endpoint incremental obrigaria a
+ * tela a calcular adicoes e remocoes e a mandar duas chamadas, com a chance
+ * de uma passar e a outra nao — e ai a tela mostraria algo que o banco nao
+ * tem. Lista vazia e uma escolha valida: desvincula o grupo de todos.
+ */
+export const definirProdutosDoGrupo = async (req: Request, res: Response) => {
+  const groupId = Number(req.params.groupId);
+  if (!Number.isInteger(groupId) || groupId <= 0) {
+    return res.status(400).json({ error: "Grupo inválido." });
+  }
+
+  const bruto = req.body?.productIds;
+  if (!Array.isArray(bruto)) {
+    return res.status(400).json({ error: "Informe productIds como lista." });
+  }
+
+  /**
+   * Estrito, e nao tolerante: um id invalido no meio da lista RECUSA a
+   * chamada inteira em vez de ser descartado. Descartar em silencio faria a
+   * tela mostrar doze vinculados e o banco guardar onze — e o unico sinal
+   * seria o lojista reparar, semanas depois, que um lanche nao oferece o
+   * molho.
+   */
+  const invalidos = bruto.filter(
+    (id: unknown) => !Number.isInteger(Number(id)) || Number(id) <= 0
+  );
+  if (invalidos.length > 0) {
+    return res.status(400).json({ error: "Há identificador de produto inválido na lista." });
+  }
+
+  const productIds = [...new Set(bruto.map((id: unknown) => Number(id)))];
+
+  try {
+    const tenant = await prisma.tenant.findUnique({
+      where: { slug: req.params.tenantSlug },
+      select: { id: true },
+    });
+    if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
+
+    const grupo = await prisma.complements.findFirst({
+      where: { id: groupId, id_tenant: tenant.id },
+      select: { id: true, nome: true },
+    });
+    if (!grupo) return res.status(404).json({ error: "Grupo não encontrado." });
+
+    const produtos = await prisma.product.findMany({
+      where: { id: { in: productIds }, id_tenant: tenant.id },
+      select: { id: true, nome: true, isComplement: true },
+    });
+
+    // Id que nao e desta loja (ou nao existe) nao pode passar em silencio: a
+    // tela mostraria doze vinculados e o banco teria onze.
+    if (produtos.length !== productIds.length) {
+      return res.status(404).json({
+        error: "Um ou mais produtos não pertencem a esta loja.",
+        detalhe: {
+          encontrados: produtos.length,
+          enviados: productIds.length,
+        },
+      });
+    }
+
+    /**
+     * Produto que E uma opcao nao pode OFERECER grupos.
+     *
+     * A mesma regra ja existe no lado do produto (productController recusa
+     * `isComplement` com grupos). Sem repeti-la aqui, a tela de grupos seria
+     * um caminho lateral para criar exatamente o estado que o outro lado
+     * proibe — e um complemento que abre outro grupo nao tem tela no
+     * cardapio para ser escolhido.
+     */
+    const opcoes = produtos.filter((p) => p.isComplement);
+    if (opcoes.length > 0) {
+      return res.status(400).json({
+        error: `${opcoes.map((p) => `"${p.nome}"`).join(", ")} ${
+          opcoes.length === 1 ? "é uma opção e não pode" : "são opções e não podem"
+        } oferecer grupos de complementos.`,
+      });
+    }
+
+    await prisma.complements.update({
+      where: { id: grupo.id },
+      data: { products: { set: productIds.map((id) => ({ id })) } },
+    });
+
+    return res.status(200).json({
+      groupId: grupo.id,
+      productIds,
+      total: productIds.length,
+    });
+  } catch (e) {
+    console.error("[complementos] falha ao definir produtos do grupo:", e);
+    return res.status(500).json({
+      error: "Falha ao salvar os produtos deste grupo.",
+      detalhe: (e as Error).message,
+    });
   }
 };

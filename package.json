@@ -7,9 +7,14 @@
     "dev": "nodemon src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "seed": "ts-node src/seed.ts",
+    "estoque:recalcular": "ts-node src/scripts/recalcularDisponibilidadeDeTodos.ts",
     "vercel-build": "npx prisma migrate deploy && npx prisma generate",
     "test": "vitest run",
     "test:watch": "vitest"
+  },
+  "prisma": {
+    "seed": "ts-node src/seed.ts"
   },
   "engines": {
     "node": "18.x"

@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { ExtendedRequest } from "../types/extended-request";
+import { urlPublicaDaImagem } from "../lib/urlImagem";
 import jwt from "jsonwebtoken";
 import { updateTenantSchema, createTenantLayoutSchema } from "../schema/Tenant";
 import {
@@ -225,7 +226,10 @@ export const updateTenantLayout = async (req: Request, res: Response) => {
   const { nome, main_color, second_color } = req.body;
 
   // Extrair o arquivo da imagem do upload (via Multer)
-  const img = (req.file as any)?.location || (req.file as any)?.path; // Ajuste dependendo do local de armazenamento
+  // `location` e a URL direta do S3, e o bucket e privado: responde 403
+  // para o cliente. Quem serve a imagem e o CloudFront.
+  const chaveDaImagem = (req.file as any)?.key;
+  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
 
   // Validar se ao menos um campo foi fornecido
   if (!nome && !main_color && !second_color && !img) {
@@ -578,7 +582,10 @@ export const createTenantLayout = async (req: Request, res: Response) => {
     }
 
     const { body } = req;
-    const img = (req.file as any)?.location || (req.file as any)?.path;
+    // `location` e a URL direta do S3, e o bucket e privado: responde 403
+    // para o cliente. Quem serve a imagem e o CloudFront.
+    const chaveDaImagem = (req.file as any)?.key;
+    const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
 
     // 1. Validar os dados de entrada
     const validationResult = createTenantLayoutSchema.safeParse(body);

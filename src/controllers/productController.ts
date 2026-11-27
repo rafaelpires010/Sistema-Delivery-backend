@@ -1,6 +1,7 @@
 import { Request, RequestHandler, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { createProductSchema, updateProductSchema } from "../schema/product";
+import { urlPublicaDaImagem } from "../lib/urlImagem";
 
 const prisma = new PrismaClient();
 
@@ -58,12 +59,23 @@ export const getProductsByTenantActive: RequestHandler = async (
           where: {
             ativo: true,
             isComplement: false, // Apenas produtos principais
+            // Disponibilidade derivada do estoque, separada do `ativo`: o lojista
+            // pode ter o produto ligado, mas sem insumo para uma unidade ele nao
+            // sai da cozinha. Vender aqui geraria pedido que a loja nao entrega.
+            disponivel: true,
           },
           include: {
             category: true,
             complements: {
+              // Grupo desligado nao e oferecido. O painel sempre teve o
+              // interruptor, mas sem este `where` desligar nao tirava nada do
+              // cardapio — o cliente seguia vendo o grupo inteiro.
+              where: { ativo: true },
               include: {
                 items: {
+                  // Adicional sem estoque nao pode ser oferecido: o cliente escolheria
+                  // um bacon que a cozinha nao tem.
+                  where: { product: { ativo: true, disponivel: true } },
                   include: {
                     product: true, // Inclui o produto vinculado ao complemento
                   },
@@ -159,18 +171,45 @@ export const createProduct: RequestHandler = async (
     descricao,
     complementsGroupIds,
     isComplement,
+    duplicarDe,
   } = req.body;
-  const img = (req.file as any)?.location;
+  // `location` e a URL direta do S3, e o bucket e privado: ela devolve 403
+  // para o cliente. A URL que vai para Product.img e a do CloudFront,
+  // montada a partir da mesma chave do objeto.
+  const chaveDaImagem = (req.file as any)?.key;
+  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
   const tenantSlug = req.params.tenantSlug;
 
-  if (!nome || !id_category || !preco) {
+  if (!nome || !id_category) {
     return res
       .status(400)
-      .json({ error: "Nome, categoria e preço são obrigatórios." });
+      .json({ error: "Nome e categoria são obrigatórios." });
+  }
+
+  /**
+   * AUSENTE e ZERO sao coisas diferentes.
+   *
+   * Zero e um preco legitimo — brinde, cortesia, item que so existe como
+   * complemento. Campo vazio e "esqueci", e um produto no cardapio publico a
+   * R$ 0,00 por esquecimento e o acidente que esta checagem evita. Por isso a
+   * presenca e exigida aqui e o VALOR e validado adiante, onde zero passa.
+   *
+   * `String(preco)` e nao `preco.replace`: um cliente JSON manda numero, e o
+   * formulario manda texto; o segundo caso quebrava com "replace is not a
+   * function" na primeira vez que alguem saisse do multipart.
+   */
+  const precoTexto = String(preco ?? "").trim();
+  if (precoTexto === "") {
+    return res
+      .status(400)
+      .json({ error: "Informe o preço. Use 0 se o item for gratuito." });
   }
 
   const idCategory = parseInt(id_category as string, 10);
-  const price = parseFloat(preco.replace(",", ".") as string);
+  const price = parseFloat(precoTexto.replace(",", "."));
+  if (Number.isNaN(price)) {
+    return res.status(400).json({ error: "Preço inválido." });
+  }
   const isComplementProduct = isComplement === "true" || isComplement === true;
 
   // Se for um produto complemento, não pode ter grupos de complementos
@@ -215,9 +254,48 @@ export const createProduct: RequestHandler = async (
         .json({ error: "Categoria não encontrada ou não pertence ao tenant." });
     }
 
+    /**
+     * DUPLICAR UM PRODUTO.
+     *
+     * O formulario carrega sozinho nome, preco, categoria, descricao e
+     * complementos — sao campos que o lojista ve e edita. Duas coisas ele NAO
+     * consegue levar junto, e sao justamente as caras de refazer:
+     *
+     *   a FOTO, que viraria um novo upload da mesma imagem;
+     *   a FICHA TECNICA, que e a receita inteira, item a item.
+     *
+     * Por isso a duplicacao acontece aqui e nao so no formulario. O id da
+     * origem e validado contra o tenant: sem isso, mandar o id de outra loja
+     * copiaria a receita dela.
+     */
+    let origem: { img: string | null } | null = null;
+    let idOrigem: number | null = null;
+    if (duplicarDe !== undefined && duplicarDe !== null && duplicarDe !== "") {
+      idOrigem = parseInt(String(duplicarDe), 10);
+      if (Number.isNaN(idOrigem)) {
+        return res.status(400).json({ error: "duplicarDe inválido." });
+      }
+      origem = await prisma.product.findFirst({
+        where: { id: idOrigem, id_tenant: tenant.id },
+        select: { img: true },
+      });
+      if (!origem) {
+        return res
+          .status(404)
+          .json({ error: "Produto de origem não encontrado nesta loja." });
+      }
+    }
+
     const data = {
       nome,
-      img: img || null, // Imagem opcional
+      /**
+       * Foto enviada vence a herdada: quem subiu um arquivo quis trocar.
+       *
+       * Reusar a MESMA url e seguro aqui porque nada no sistema apaga objeto
+       * do S3 — excluir um produto deixa o arquivo no bucket. Dois produtos
+       * apontando para a mesma foto nao quebram um ao outro.
+       */
+      img: img || origem?.img || null,
       id_category: idCategory,
       preco: price,
       descricao: descricao ?? "",
@@ -234,26 +312,60 @@ export const createProduct: RequestHandler = async (
     }
 
     // Create the product
-    const newProduct = await prisma.product.create({
-      data: {
-        ...body.data,
-        ...(parsedComplementsGroupIds.length > 0 && {
+    /**
+     * Produto e receita nascem JUNTOS quando ha duplicacao.
+     *
+     * Fora da transacao, uma falha ao copiar a ficha deixaria um produto novo
+     * SEM receita — que vende sem baixar estoque, calado. Meio duplicado e
+     * pior que nenhum, porque parece pronto.
+     */
+    const newProduct = await prisma.$transaction(async (tx) => {
+      const criado = await tx.product.create({
+        data: {
+          ...body.data,
+          ...(parsedComplementsGroupIds.length > 0 && {
+            complements: {
+              connect: parsedComplementsGroupIds.map((id: number) => ({ id })),
+            },
+          }),
+        },
+        include: {
           complements: {
-            connect: parsedComplementsGroupIds.map((id: number) => ({ id })),
-          },
-        }),
-      },
-      include: {
-        complements: {
-          include: {
-            items: {
-              include: {
-                product: true,
+            include: {
+              items: {
+                include: {
+                  product: true,
+                },
               },
             },
           },
         },
-      },
+      });
+
+      if (idOrigem !== null) {
+        const ficha = await tx.fichaTecnica.findFirst({
+          where: { tenantId: tenant.id, productId: idOrigem },
+          include: { itens: true },
+        });
+        // Origem sem receita nao e erro: o produto novo simplesmente nasce
+        // sem ficha, igual ao que foi copiado.
+        if (ficha && ficha.itens.length > 0) {
+          await tx.fichaTecnica.create({
+            data: {
+              tenantId: tenant.id,
+              productId: criado.id,
+              itens: {
+                create: ficha.itens.map((i) => ({
+                  insumoId: i.insumoId,
+                  quantidade: i.quantidade,
+                })),
+              },
+            },
+          });
+        }
+      }
+
+      return criado;
     });
 
     res.status(201).json(newProduct);
@@ -330,7 +442,11 @@ export const updateProduct: RequestHandler = async (
   } = req.body;
 
   console.log("Dados recebidos:", req.body);
-  const img = (req.file as any)?.location;
+  // `location` e a URL direta do S3, e o bucket e privado: ela devolve 403
+  // para o cliente. A URL que vai para Product.img e a do CloudFront,
+  // montada a partir da mesma chave do objeto.
+  const chaveDaImagem = (req.file as any)?.key;
+  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
   const productId = parseInt(req.params.productId, 10);
   const tenantSlug = req.params.tenantSlug;
   const isComplementProduct = isComplement === "true" || isComplement === true;
@@ -376,7 +492,18 @@ export const updateProduct: RequestHandler = async (
     if (img) dataToUpdate.img = img;
     if (id_category)
       dataToUpdate.id_category = parseInt(id_category as string, 10);
-    if (preco) dataToUpdate.preco = parseFloat(preco.replace(",", "."));
+    /**
+     * Ausente nao mexe; presente grava — inclusive "0", que e preco valido.
+     * `if (preco)` descartava o numero 0 vindo de um cliente JSON, e
+     * `preco.replace` quebrava nele por nao ser string.
+     */
+    if (preco !== undefined && preco !== null && String(preco).trim() !== "") {
+      const novo = parseFloat(String(preco).trim().replace(",", "."));
+      if (Number.isNaN(novo)) {
+        return res.status(400).json({ error: "Preço inválido." });
+      }
+      dataToUpdate.preco = novo;
+    }
     if (descricao) dataToUpdate.descricao = descricao;
     if (isComplement !== undefined)
       dataToUpdate.isComplement = isComplementProduct;
@@ -392,8 +519,6 @@ export const updateProduct: RequestHandler = async (
       const parsedIds = ids
         .map((id: string) => parseInt(id, 10))
         .filter((id: number) => !isNaN(id));
-
-      console.log("IDs dos grupos de complementos:", parsedIds);
 
       // Atualizar os grupos de complementos
       dataToUpdate.complements = {
