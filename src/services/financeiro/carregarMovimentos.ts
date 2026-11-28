@@ -6,6 +6,7 @@ import {
   type MoldeDeDespesa,
 } from "./ocorrenciasFixas";
 import { recebimentosDosPedidos, type RegraDeRecebimentoLida } from "./recebimentos";
+import { ehDinheiro } from "./dinheiro";
 import {
   dataDoDia,
   diaDeData,
@@ -57,7 +58,9 @@ export async function carregarMovimentos(
         isTest: true,
         dataHora_order: true,
         formaPagamentoId: true,
-        formaPagamento: { select: { nome: true } },
+        // `tipo` e o que separa a gaveta do banco. `nome` e so rotulo: uma
+        // loja pode chamar a forma de "Dinheiro na entrega".
+        formaPagamento: { select: { nome: true, tipo: true } },
       },
     }),
     prisma.regraDeRecebimento.findMany({ where: { tenantId } }),
@@ -120,6 +123,12 @@ export async function carregarMovimentos(
     taxaPercentual: r.taxaPercentual,
   }));
 
+  // `Recebimento` nao carrega a forma de pagamento — ele responde "quanto e
+  // quando", nao "por onde". O vinculo volta aqui pelo id do pedido.
+  const pedidoEmDinheiro = new Map(
+    pedidos.map((p) => [p.id, ehDinheiro(p.formaPagamento?.tipo)])
+  );
+
   for (const recebimento of recebimentosDosPedidos(pedidos, regrasLidas)) {
     movimentos.push({
       chave: `venda:${recebimento.orderId}`,
@@ -138,6 +147,7 @@ export async function carregarMovimentos(
       fornecedor: null,
       taxa: recebimento.taxa.isZero() ? null : recebimento.taxa,
       referenciaId: recebimento.orderId,
+      emDinheiro: pedidoEmDinheiro.get(recebimento.orderId) ?? false,
     });
   }
 
@@ -161,6 +171,12 @@ export async function carregarMovimentos(
       fornecedor: c.lote?.fornecedor?.nome ?? null,
       taxa: null,
       referenciaId: c.id,
+      // `Compra` nao guarda forma de pagamento, entao a compra NAO entra no
+      // saldo da gaveta. Chutar `true` faria a conferencia do dia acusar uma
+      // falta inventada; `false` deixa o saldo da gaveta otimista quando a
+      // loja paga a feira em especie. Escolhido o erro que a tela consegue
+      // avisar — ver o aviso no dialogo de ajuste.
+      emDinheiro: false,
     });
   }
 
@@ -188,6 +204,7 @@ export async function carregarMovimentos(
       fornecedor: l.fornecedor?.nome ?? null,
       taxa: null,
       referenciaId: l.id,
+      emDinheiro: l.emDinheiro,
     });
   }
 
@@ -229,6 +246,10 @@ export async function carregarMovimentos(
       fornecedor: null,
       taxa: null,
       referenciaId: o.despesaFixaId,
+      // Ocorrencia que ninguem pagou ainda nao saiu de gaveta nenhuma. Ela
+      // nunca e `realizado`, entao isto nem chega a somar — fica explicito
+      // para que o dia do pagamento (que vira Lancamento) seja quem decide.
+      emDinheiro: false,
     });
   }
 

@@ -19,6 +19,7 @@ const mov = (p: Partial<MovimentoDeCaixa> = {}): MovimentoDeCaixa => ({
   fornecedor: null,
   taxa: null,
   referenciaId: null,
+  emDinheiro: false,
   ...p,
 });
 
@@ -223,5 +224,92 @@ describe("saidasPorCategoria", () => {
       mov({ tipo: "SAIDA", categoria: null, valor: new Prisma.Decimal("70") }),
     ]);
     expect(r).toEqual([{ categoria: "Sem categoria", valor: "70.00" }]);
+  });
+});
+
+/**
+ * O saldo da gaveta.
+ *
+ * Nao e um recorte do saldo total: ele acumula desde sempre (o troco de
+ * ontem ainda esta la hoje) e so conta o que passou por dinheiro.
+ */
+describe("saldo em dinheiro", () => {
+  it("soma so o que passou pela gaveta, ignorando pix e cartao", () => {
+    const f = montarFluxo(
+      [
+        mov({ dia: "2026-03-10", valor: new Prisma.Decimal("100"), emDinheiro: true }),
+        mov({ dia: "2026-03-10", valor: new Prisma.Decimal("900") }), // pix
+      ],
+      "2026-03-01",
+      "2026-03-31",
+      HOJE
+    );
+    expect(f.saldoFinal).toBe("1000.00");
+    expect(f.saldoEmDinheiro).toBe("100.00");
+  });
+
+  it("saida em dinheiro baixa a gaveta", () => {
+    const f = montarFluxo(
+      [
+        mov({ dia: "2026-03-10", valor: new Prisma.Decimal("300"), emDinheiro: true }),
+        mov({
+          dia: "2026-03-11",
+          tipo: "SAIDA",
+          origem: "LANCAMENTO",
+          valor: new Prisma.Decimal("50"),
+          emDinheiro: true,
+        }),
+      ],
+      "2026-03-01",
+      "2026-03-31",
+      HOJE
+    );
+    expect(f.saldoEmDinheiro).toBe("250.00");
+  });
+
+  it("ACUMULA desde antes do periodo: o troco de ontem ainda esta na gaveta", () => {
+    const f = montarFluxo(
+      [
+        mov({ dia: "2026-01-05", valor: new Prisma.Decimal("200"), emDinheiro: true }),
+        mov({ dia: "2026-03-10", valor: new Prisma.Decimal("80"), emDinheiro: true }),
+      ],
+      "2026-03-01",
+      "2026-03-31",
+      HOJE
+    );
+    // So o de marco entra em `entradas`; a gaveta tem os dois.
+    expect(f.entradas).toBe("80.00");
+    expect(f.saldoEmDinheiro).toBe("280.00");
+  });
+
+  it("previsto NAO entra: dinheiro que ainda nao foi recebido nao esta na gaveta", () => {
+    const f = montarFluxo(
+      [
+        mov({ dia: "2026-03-10", valor: new Prisma.Decimal("100"), emDinheiro: true }),
+        mov({
+          dia: "2026-03-20",
+          valor: new Prisma.Decimal("500"),
+          emDinheiro: true,
+          realizado: false,
+        }),
+      ],
+      "2026-03-01",
+      "2026-03-31",
+      HOJE
+    );
+    expect(f.saldoEmDinheiro).toBe("100.00");
+  });
+
+  it("nao conta o que acontece DEPOIS do fim do periodo", () => {
+    const f = montarFluxo(
+      [
+        mov({ dia: "2026-03-10", valor: new Prisma.Decimal("100"), emDinheiro: true }),
+        mov({ dia: "2026-04-02", valor: new Prisma.Decimal("70"), emDinheiro: true }),
+      ],
+      "2026-03-01",
+      "2026-03-31",
+      "2026-04-30"
+    );
+    expect(f.saldoEmDinheiro).toBe("100.00");
   });
 });

@@ -1050,6 +1050,18 @@ model Lancamento {
 
   observacao String?
 
+  /// Este lancamento passou pela GAVETA?
+  ///
+  /// Serve ao saldo em dinheiro, que e outra conta: a venda no pix cai na
+  /// conta, a venda em dinheiro fica na gaveta, e so a segunda da para
+  /// conferir contando cedula. Sem esta coluna, pagar o motoboy em dinheiro
+  /// baixaria o saldo total e deixaria o saldo da gaveta intacto — e a
+  /// conferencia do dia acusaria uma falta que nao existe.
+  ///
+  /// Default false: lancamento digitado sem dizer nada e tratado como banco,
+  /// que e o caso comum (boleto, pix, transferencia).
+  emDinheiro Boolean @default(false)
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 

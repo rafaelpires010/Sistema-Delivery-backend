@@ -274,6 +274,7 @@ export const listarContas = async (req: Request, res: Response) => {
         categoria: l.categoria,
         fornecedor: l.fornecedor,
         observacao: l.observacao,
+        emDinheiro: l.emDinheiro,
         /** Nasceu de um molde: editar o valor aqui não muda o molde. */
         deDespesaFixa: l.despesaFixaId !== null,
       })),
@@ -288,6 +289,9 @@ export const listarContas = async (req: Request, res: Response) => {
         vencimento: o.vencimento,
         categoria: categoriaDoMolde.get(o.despesaFixaId) ?? null,
         fornecedor: null,
+        // Ocorrencia que ainda nao existe como linha: quem decide a forma e
+        // quem for paga-la.
+        emDinheiro: false,
         observacao: null,
         deDespesaFixa: true,
       })),
@@ -483,6 +487,10 @@ function lerLancamento(corpo: any) {
     categoriaId: inteiroOuNulo(corpo?.categoriaId),
     fornecedorId: inteiroOuNulo(corpo?.fornecedorId),
     observacao: textoOuNulo(corpo?.observacao),
+    // Estrito: so `true` liga. Omitir, mandar "false" como texto ou 0 cai em
+    // banco, que e o caso comum — marcar a gaveta por engano inventaria
+    // dinheiro na conferencia do fim do dia.
+    emDinheiro: corpo?.emDinheiro === true,
   };
 }
 
@@ -505,6 +513,7 @@ export const criarLancamento = async (req: Request, res: Response) => {
         categoriaId: lido.categoriaId,
         fornecedorId: lido.fornecedorId,
         observacao: lido.observacao,
+        emDinheiro: lido.emDinheiro,
       },
       select: { id: true },
     });
@@ -543,6 +552,7 @@ export const atualizarLancamento = async (req: Request, res: Response) => {
         categoriaId: lido.categoriaId,
         fornecedorId: lido.fornecedorId,
         observacao: lido.observacao,
+        emDinheiro: lido.emDinheiro,
       },
     });
     return res.status(200).json({ id });
@@ -1254,11 +1264,25 @@ function saldoValido(bruto: unknown): Prisma.Decimal | null {
  * com data de hoje, contaria o ajuste duas vezes. A contagem acontece hoje,
  * entao a referencia e hoje, sempre.
  */
-async function saldoDeHoje(tenantId: number, hoje: DiaISO) {
+async function saldosDeHoje(tenantId: number, hoje: DiaISO) {
   const movimentos = await carregarMovimentos(tenantId, hoje, hoje, hoje);
   // montarFluxo com de=ate=hoje devolve saldoInicial (tudo que ja aconteceu
   // antes de hoje) somado ao que aconteceu hoje — que e a definicao.
-  return new Prisma.Decimal(montarFluxo(movimentos, hoje, hoje, hoje).saldoFinal);
+  const fluxo = montarFluxo(movimentos, hoje, hoje, hoje);
+  return {
+    total: new Prisma.Decimal(fluxo.saldoFinal),
+    dinheiro: new Prisma.Decimal(fluxo.saldoEmDinheiro),
+  };
+}
+
+/** Qual das duas contas esta sendo conferida. */
+type EscopoDoAjuste = "TOTAL" | "DINHEIRO";
+
+function escopoValido(bruto: unknown): EscopoDoAjuste | null {
+  // Ausente vira TOTAL: e o que a rota ja fazia antes de existir o escopo,
+  // e cliente antigo nao pode mudar de comportamento por omissao.
+  if (bruto === undefined || bruto === null || bruto === "") return "TOTAL";
+  return bruto === "TOTAL" || bruto === "DINHEIRO" ? bruto : null;
 }
 
 export const obterSaldoDoCaixa = async (req: Request, res: Response) => {
@@ -1267,8 +1291,12 @@ export const obterSaldoDoCaixa = async (req: Request, res: Response) => {
     if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
 
     const h = diaDeHoje();
-    const saldo = await saldoDeHoje(tenant.id, h);
-    return res.status(200).json({ saldo: saldo.toFixed(2), hoje: h });
+    const saldos = await saldosDeHoje(tenant.id, h);
+    return res.status(200).json({
+      saldo: saldos.total.toFixed(2),
+      saldoEmDinheiro: saldos.dinheiro.toFixed(2),
+      hoje: h,
+    });
   } catch (e) {
     console.error("[financeiro] falha ao ler o saldo do caixa:", e);
     return res.status(500).json({ error: "Falha ao ler o saldo do caixa." });
@@ -1292,12 +1320,18 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
     });
   }
 
+  const escopo = escopoValido(req.body?.escopo);
+  if (escopo === null) {
+    return res.status(400).json({ error: "Escopo inválido." });
+  }
+
   try {
     const tenant = await tenantDoSlug(req.params.tenantSlug);
     if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
 
     const h = diaDeHoje();
-    const calculado = await saldoDeHoje(tenant.id, h);
+    const saldos = await saldosDeHoje(tenant.id, h);
+    const calculado = escopo === "DINHEIRO" ? saldos.dinheiro : saldos.total;
     const ajuste = calcularAjuste(calculado, contado);
 
     if (!ajuste.precisa) {
@@ -1305,6 +1339,7 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
       // que corrigir, e dizer isso e a resposta util.
       return res.status(200).json({
         ajustado: false,
+        escopo,
         saldo: calculado.toFixed(2),
         mensagem: "O caixa já bate. Nenhum lançamento foi criado.",
       });
@@ -1331,7 +1366,8 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
       data: {
         tenantId: tenant.id,
         tipo: ajuste.tipo,
-        descricao: CATEGORIA_AJUSTE,
+        descricao:
+          escopo === "DINHEIRO" ? `${CATEGORIA_AJUSTE} (dinheiro)` : CATEGORIA_AJUSTE,
         valor: ajuste.valor,
         vencimento: dataDoDia(h),
         // Pago na hora: o dinheiro ja esta (ou ja nao esta) na gaveta. Sem
@@ -1339,6 +1375,10 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
         // errado — que e exatamente o que se veio corrigir.
         pagoEm: dataDoDia(h),
         categoriaId: categoria.id,
+        // Ajuste de gaveta PRECISA ser dinheiro: senao ele corrige o saldo
+        // total, deixa o da gaveta intacto, e a conferencia de amanha acusa
+        // a mesma diferenca de novo, para sempre.
+        emDinheiro: escopo === "DINHEIRO",
         observacao: [observacaoDoAjuste(calculado, contado), observacaoDoLojista]
           .filter(Boolean)
           .join(" "),
@@ -1348,6 +1388,7 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
 
     return res.status(201).json({
       ajustado: true,
+      escopo,
       id: lancamento.id,
       tipo: ajuste.tipo,
       valor: ajuste.valor.toFixed(2),

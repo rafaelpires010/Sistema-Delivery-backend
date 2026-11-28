@@ -48,6 +48,11 @@ export type MovimentoDeCaixa = {
   taxa: Prisma.Decimal | null;
   /** Id na tabela de origem, para a tela conseguir abrir o detalhe. */
   referenciaId: number | null;
+  /**
+   * Passou pela gaveta? Pix e cartao caem na conta; so o que e `true` aqui
+   * da para conferir contando cedula.
+   */
+  emDinheiro: boolean;
 };
 
 export type LinhaDoDia = {
@@ -85,6 +90,15 @@ export type Fluxo = {
   saldoProjetado: string;
   /** Quanto ficou pelo caminho em comissão e taxa, no período. */
   taxas: string;
+  /**
+   * O que deveria estar NA GAVETA no fim de `ate` — acumulado desde sempre,
+   * como `saldoFinal`, e nao so o movimento do periodo.
+   *
+   * Nao e um recorte do saldo total: compra de insumo nao entra, porque
+   * `Compra` nao guarda forma de pagamento. Quem le precisa saber disso, e
+   * a tela diz.
+   */
+  saldoEmDinheiro: string;
   dias: LinhaDoDia[];
   movimentos: MovimentoDeCaixa[];
 };
@@ -116,6 +130,13 @@ export function montarFluxo(
   const aPagar = somar(previstos, "SAIDA");
 
   const saldoFinal = saldoInicial.add(entradas).sub(saidas);
+
+  // Acumulado desde o inicio, nao so o periodo: a gaveta de hoje tem o troco
+  // de ontem. Somar so o periodo diria que a gaveta nasceu no dia 1.
+  const dinheiroAteAgora = realizados.filter((m) => m.emDinheiro && m.dia <= ate);
+  const saldoEmDinheiro = somar(dinheiroAteAgora, "ENTRADA").sub(
+    somar(dinheiroAteAgora, "SAIDA")
+  );
 
   const taxas = noPeriodo.reduce(
     (acc, m) => (m.taxa ? acc.add(m.taxa) : acc),
@@ -160,6 +181,7 @@ export function montarFluxo(
     aPagar: aPagar.toFixed(2),
     saldoProjetado: saldoFinal.add(aReceber).sub(aPagar).toFixed(2),
     taxas: taxas.toFixed(2),
+    saldoEmDinheiro: saldoEmDinheiro.toFixed(2),
     dias,
     movimentos: noPeriodo.sort(
       (a, b) => a.dia.localeCompare(b.dia) || a.chave.localeCompare(b.chave)
