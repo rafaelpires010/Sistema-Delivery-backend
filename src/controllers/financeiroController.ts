@@ -6,6 +6,11 @@ import {
   saidasPorCategoria,
 } from "../services/financeiro/fluxoDeCaixa";
 import { carregarMovimentos } from "../services/financeiro/carregarMovimentos";
+import {
+  CATEGORIA_AJUSTE,
+  calcularAjuste,
+  observacaoDoAjuste,
+} from "../services/financeiro/ajusteDeCaixa";
 import { carregarResultado } from "../services/financeiro/carregarResultado";
 import { montarResultado } from "../services/financeiro/resultado";
 import {
@@ -1219,5 +1224,138 @@ export const salvarParametrosDePreco = async (req: Request, res: Response) => {
   } catch (e) {
     console.error("[financeiro] falha ao salvar parâmetros de preço:", e);
     return res.status(500).json({ error: "Falha ao salvar os parâmetros." });
+  }
+};
+
+// ============================================================
+// AJUSTE DE CAIXA
+// ============================================================
+
+/**
+ * Saldo CONTADO, que e outra coisa de um valor de lancamento.
+ *
+ * `valorValido` recusa zero e negativo de proposito — lancamento de R$ 0,00
+ * nao e lancamento. Mas "quanto tem no caixa" pode legitimamente ser zero
+ * (gaveta vazia) ou negativo (a loja gastou mais do que entrou), e recusar
+ * esses dois faria o ajuste falhar justamente nos casos em que ele mais
+ * importa.
+ */
+function saldoValido(bruto: unknown): Prisma.Decimal | null {
+  const texto = String(bruto ?? "").trim().replace(",", ".");
+  if (!/^-?\d{1,13}(\.\d{1,2})?$/.test(texto)) return null;
+  return new Prisma.Decimal(texto);
+}
+
+/**
+ * O saldo realizado ATE HOJE — nao o do periodo que a tela mostra.
+ *
+ * A diferenca importa: se o lojista estiver olhando o mes passado, o saldo
+ * final daquela tela e o de 31 dias atras. Lancar a diferenca contra ele,
+ * com data de hoje, contaria o ajuste duas vezes. A contagem acontece hoje,
+ * entao a referencia e hoje, sempre.
+ */
+async function saldoDeHoje(tenantId: number, hoje: DiaISO) {
+  const movimentos = await carregarMovimentos(tenantId, hoje, hoje, hoje);
+  // montarFluxo com de=ate=hoje devolve saldoInicial (tudo que ja aconteceu
+  // antes de hoje) somado ao que aconteceu hoje — que e a definicao.
+  return new Prisma.Decimal(montarFluxo(movimentos, hoje, hoje, hoje).saldoFinal);
+}
+
+export const obterSaldoDoCaixa = async (req: Request, res: Response) => {
+  try {
+    const tenant = await tenantDoSlug(req.params.tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
+
+    const h = diaDeHoje();
+    const saldo = await saldoDeHoje(tenant.id, h);
+    return res.status(200).json({ saldo: saldo.toFixed(2), hoje: h });
+  } catch (e) {
+    console.error("[financeiro] falha ao ler o saldo do caixa:", e);
+    return res.status(500).json({ error: "Falha ao ler o saldo do caixa." });
+  }
+};
+
+/**
+ * "Contei o caixa e deu isto." O sistema lanca a diferenca.
+ *
+ * A DIFERENCA E CALCULADA AQUI, nao no navegador. A tela leu o saldo ha
+ * alguns segundos e uma venda pode ter entrado nesse meio tempo; se ela
+ * mandasse a diferenca ja pronta, o ajuste corrigiria contra um numero
+ * velho e deixaria o caixa errado por outro motivo. O cliente manda o FATO
+ * que ele observou — quanto tem na gaveta — e o fato nao envelhece.
+ */
+export const ajustarCaixa = async (req: Request, res: Response) => {
+  const contado = saldoValido(req.body?.saldoContado);
+  if (contado === null) {
+    return res.status(400).json({
+      error: "Informe quanto há no caixa, com até duas casas decimais.",
+    });
+  }
+
+  try {
+    const tenant = await tenantDoSlug(req.params.tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
+
+    const h = diaDeHoje();
+    const calculado = await saldoDeHoje(tenant.id, h);
+    const ajuste = calcularAjuste(calculado, contado);
+
+    if (!ajuste.precisa) {
+      // 200, nao 400: o lojista fez a coisa certa e o caixa bate. Nao ha o
+      // que corrigir, e dizer isso e a resposta util.
+      return res.status(200).json({
+        ajustado: false,
+        saldo: calculado.toFixed(2),
+        mensagem: "O caixa já bate. Nenhum lançamento foi criado.",
+      });
+    }
+
+    // A categoria nasce sozinha, uma por tipo. Sem ela o ajuste cairia em
+    // "Sem categoria" no grafico de para-onde-foi-o-dinheiro, misturado com
+    // despesa que o lojista so esqueceu de classificar.
+    const categoria = await prisma.categoriaFinanceira.upsert({
+      where: {
+        tenantId_tipo_nome: {
+          tenantId: tenant.id,
+          tipo: ajuste.tipo,
+          nome: CATEGORIA_AJUSTE,
+        },
+      },
+      update: {},
+      create: { tenantId: tenant.id, tipo: ajuste.tipo, nome: CATEGORIA_AJUSTE },
+      select: { id: true },
+    });
+
+    const observacaoDoLojista = textoOuNulo(req.body?.observacao);
+    const lancamento = await prisma.lancamento.create({
+      data: {
+        tenantId: tenant.id,
+        tipo: ajuste.tipo,
+        descricao: CATEGORIA_AJUSTE,
+        valor: ajuste.valor,
+        vencimento: dataDoDia(h),
+        // Pago na hora: o dinheiro ja esta (ou ja nao esta) na gaveta. Sem
+        // `pagoEm` o ajuste entraria como previsto e o saldo seguiria
+        // errado — que e exatamente o que se veio corrigir.
+        pagoEm: dataDoDia(h),
+        categoriaId: categoria.id,
+        observacao: [observacaoDoAjuste(calculado, contado), observacaoDoLojista]
+          .filter(Boolean)
+          .join(" "),
+      },
+      select: { id: true },
+    });
+
+    return res.status(201).json({
+      ajustado: true,
+      id: lancamento.id,
+      tipo: ajuste.tipo,
+      valor: ajuste.valor.toFixed(2),
+      saldoAnterior: calculado.toFixed(2),
+      saldo: contado.toFixed(2),
+    });
+  } catch (e) {
+    console.error("[financeiro] falha ao ajustar o caixa:", e);
+    return res.status(500).json({ error: "Falha ao ajustar o caixa." });
   }
 };

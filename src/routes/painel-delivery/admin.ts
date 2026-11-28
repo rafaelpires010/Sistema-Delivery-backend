@@ -167,6 +167,8 @@ import {
   pagarConta,
   salvarParametrosDePreco,
   salvarRegra,
+  obterSaldoDoCaixa,
+  ajustarCaixa,
 } from "../../controllers/financeiroController";
 import {
   getReconciliacao,
@@ -759,6 +761,12 @@ router.post("/:tenantSlug/financeiro/contas/:id/estornar", ...fin, estornarConta
 router.post("/:tenantSlug/financeiro/lancamentos", ...fin, criarLancamento);
 router.put("/:tenantSlug/financeiro/lancamentos/:id", ...fin, atualizarLancamento);
 router.delete("/:tenantSlug/financeiro/lancamentos/:id", ...fin, excluirLancamento);
+
+// "Contei o caixa e deu isto." O GET devolve o saldo calculado ATE HOJE —
+// nao o do periodo que a tela estiver mostrando — e o POST lanca a
+// diferenca. A conta refaz no servidor: ver ajustarCaixa.
+router.get("/:tenantSlug/financeiro/caixa/saldo", ...fin, obterSaldoDoCaixa);
+router.post("/:tenantSlug/financeiro/caixa/ajuste", ...fin, ajustarCaixa);
 
 router.get("/:tenantSlug/financeiro/despesas-fixas", ...fin, listarDespesasFixas);
 router.post("/:tenantSlug/financeiro/despesas-fixas", ...fin, criarDespesaFixa);
