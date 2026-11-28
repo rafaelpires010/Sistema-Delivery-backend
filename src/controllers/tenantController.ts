@@ -448,13 +448,22 @@ export const updateTenantZone = async (req: Request, res: Response) => {
     tempoMaxEntre,
   } = req.body;
 
-  if (
-    !maxDistanceKm &&
-    !fixedFee &&
-    !additionalKmFee &&
-    !fixedDistanceKm &&
-    !tempoMaxEntre
-  ) {
+  /**
+   * Contra `undefined`, NAO contra falsy.
+   *
+   * `!fixedFee` e verdadeiro quando a taxa e 0 — e frete gratis e uma
+   * configuracao legitima. Com o teste antigo, zerar a taxa era interpretado
+   * como "nao mandou nada" e o valor velho permanecia: o lojista salvava,
+   * via "sucesso" e o frete continuava sendo cobrado.
+   */
+  const nada =
+    maxDistanceKm === undefined &&
+    fixedFee === undefined &&
+    additionalKmFee === undefined &&
+    fixedDistanceKm === undefined &&
+    tempoMaxEntre === undefined;
+
+  if (nada) {
     return res.status(400).json({
       error: "É necessário fornecer ao menos um campo para atualização.",
     });
@@ -469,6 +478,8 @@ export const updateTenantZone = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Tenant não encontrado." });
     }
 
+    // `??` ja respeita o zero (so cai no antigo em null/undefined), e por
+    // isso aqui nao precisou mudar — o defeito estava so na guarda acima.
     const data = {
       maxDistanceKm: maxDistanceKm ?? tenantZone.maxDistanceKm,
       fixedFee: fixedFee ?? tenantZone.fixedFee,

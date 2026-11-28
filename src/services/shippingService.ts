@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { calculateDistance } from "../utils/distanceCalc";
+import { taxaDeEntrega } from "./taxaDeEntrega";
 
 const prisma = new PrismaClient();
 
@@ -69,20 +70,13 @@ export async function calculateShippingCost(
 
     console.log("Zonas Encontradas:", zones);
 
+    // A conta mora em services/taxaDeEntrega, testada sem banco, porque o
+    // painel mostra uma previa dela enquanto o lojista digita. Duas copias
+    // da formula divergiriam no primeiro ajuste.
     for (const zone of zones) {
-      if (distanceKm <= zone.maxDistanceKm) {
-        let totalFee = zone.fixedFee;
-        // Verifica se a distância está dentro da cobertura da taxa fixa
-        if (distanceKm > zone.fixedDistanceKm) {
-          // Calcula a taxa fixa + taxa adicional por zona
-          const extraDistance = distanceKm - zone.fixedDistanceKm;
-          const additionalFee = Math.ceil(extraDistance) * zone.additionalKmFee;
-          totalFee += additionalFee;
-        }
-        return {
-          cost: totalFee,
-          deliveryTime: zone.tempoMaxEntre,
-        };
+      const custo = taxaDeEntrega(zone, distanceKm);
+      if (custo !== null) {
+        return { cost: custo, deliveryTime: zone.tempoMaxEntre };
       }
     }
 
