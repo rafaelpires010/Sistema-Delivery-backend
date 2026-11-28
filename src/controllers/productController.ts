@@ -181,7 +181,23 @@ export const createProduct: RequestHandler = async (
   // para o cliente. A URL que vai para Product.img e a do CloudFront,
   // montada a partir da mesma chave do objeto.
   const chaveDaImagem = (req.file as any)?.key;
-  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
+  // Em try porque isto LANCA quando CLOUDFRONT_IMAGENS_URL falta — e, num
+  // handler `async` do Express 4, o lance vira promessa rejeitada que nao
+  // chega a nenhum middleware de erro. O resultado era o processo inteiro
+  // morrendo a cada tentativa de cadastro com foto. `conferirAmbiente` na
+  // partida torna isto improvavel; aqui garante uma resposta em vez de um
+  // pedido pendurado.
+  let img: string | undefined;
+  try {
+    img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
+  } catch (e) {
+    console.error("[produto] imagem sem URL publica:", e);
+    return res.status(500).json({
+      error:
+        "A imagem foi enviada mas o servidor não conseguiu montar o endereço " +
+        "dela. Avise o suporte: falta configuração de CDN.",
+    });
+  }
   const tenantSlug = req.params.tenantSlug;
 
   if (!nome || !id_category) {
@@ -450,7 +466,23 @@ export const updateProduct: RequestHandler = async (
   // para o cliente. A URL que vai para Product.img e a do CloudFront,
   // montada a partir da mesma chave do objeto.
   const chaveDaImagem = (req.file as any)?.key;
-  const img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
+  // Em try porque isto LANCA quando CLOUDFRONT_IMAGENS_URL falta — e, num
+  // handler `async` do Express 4, o lance vira promessa rejeitada que nao
+  // chega a nenhum middleware de erro. O resultado era o processo inteiro
+  // morrendo a cada tentativa de cadastro com foto. `conferirAmbiente` na
+  // partida torna isto improvavel; aqui garante uma resposta em vez de um
+  // pedido pendurado.
+  let img: string | undefined;
+  try {
+    img = chaveDaImagem ? urlPublicaDaImagem(chaveDaImagem) : undefined;
+  } catch (e) {
+    console.error("[produto] imagem sem URL publica:", e);
+    return res.status(500).json({
+      error:
+        "A imagem foi enviada mas o servidor não conseguiu montar o endereço " +
+        "dela. Avise o suporte: falta configuração de CDN.",
+    });
+  }
   const productId = parseInt(req.params.productId, 10);
   const tenantSlug = req.params.tenantSlug;
   const isComplementProduct = isComplement === "true" || isComplement === true;

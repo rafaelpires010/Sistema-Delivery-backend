@@ -6,6 +6,7 @@ import path from "path";
 import { Server } from "socket.io";
 
 import { prisma } from "./lib/prisma";
+import { conferirAmbiente } from "./lib/conferirAmbiente";
 import { iniciarWorkerIfood } from "./services/ifood/workerIfood";
 
 import adminRoutes from "./routes/painel-delivery/admin";
@@ -40,6 +41,16 @@ import agenteDeImpressaoRoutes from "./routes/agenteDeImpressao";
  * nao precisa de privilegio, e a renovacao do certificado acontece sem
  * reiniciar o backend. O codigo deixa de saber em que dominio esta.
  */
+
+/**
+ * Antes de qualquer coisa: o .env esta completo?
+ *
+ * Uma variavel que so e lida la na frente — no cadastro de produto com foto,
+ * por exemplo — transforma uma instalacao incompleta num defeito que aparece
+ * horas depois, longe da causa. Aqui o processo nao sobe, e o log diz o nome
+ * da variavel.
+ */
+conferirAmbiente();
 
 const app = express();
 
@@ -81,6 +92,26 @@ app.use(
   cupomRouter,
   formaPagamentoRouter,
   vendasRouter
+);
+
+/**
+ * O ultimo da fila: erro que ninguem tratou vira 500 com corpo JSON.
+ *
+ * Os quatro parametros sao a assinatura que o Express usa para reconhecer um
+ * tratador de erro. Tirar o `_proximo`, mesmo sem usar, faz o Express tratar
+ * isto como rota comum e o erro passa direto.
+ */
+app.use(
+  (
+    erro: any,
+    _req: express.Request,
+    res: express.Response,
+    _proximo: express.NextFunction
+  ) => {
+    console.error("[erro nao tratado]", erro);
+    if (res.headersSent) return;
+    res.status(500).json({ error: "Erro interno do servidor." });
+  }
 );
 
 const servidor = http.createServer(app);
@@ -127,6 +158,33 @@ app.set("socketio", io);
  * mao vazia. Por isso nada de PM2 em modo cluster nem replicas no compose.
  */
 iniciarWorkerIfood(prisma, io);
+
+/**
+ * UMA REQUISICAO NAO DERRUBA O SERVIDOR.
+ *
+ * Express 4 nao captura promessa rejeitada de handler `async`: ela vira
+ * unhandledRejection, e o Node 20 mata o processo por padrao. Foi o que
+ * aconteceu com a `CLOUDFRONT_IMAGENS_URL` ausente — cada tentativa de
+ * cadastrar produto derrubava a API inteira, levando junto os sockets de
+ * todas as lojas, os pedidos em voo e o worker do iFood.
+ *
+ * Aqui o erro e registrado e o processo segue. A requisicao que falhou fica
+ * sem resposta e o navegador acusa erro de rede — ruim, mas incomparavelmente
+ * melhor do que derrubar todo mundo. O `conferirAmbiente` acima existe para
+ * que a causa mais provavel disto nem chegue a subir.
+ */
+process.on("unhandledRejection", (motivo) => {
+  console.error("[promessa rejeitada sem tratamento]", motivo);
+});
+
+/**
+ * Excecao sincrona fora de requisicao E motivo para sair: o estado do
+ * processo depois dela nao e confiavel, e o container reinicia limpo.
+ */
+process.on("uncaughtException", (erro) => {
+  console.error("[excecao nao capturada] encerrando para reiniciar limpo:", erro);
+  process.exit(1);
+});
 
 const porta = Number(process.env.PORT ?? 9000);
 
