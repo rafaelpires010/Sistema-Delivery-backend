@@ -16,7 +16,16 @@ export async function calculateShippingHandler(req: Request, res: Response) {
     );
 
     if ("error" in shippingInfo) {
-      return res.status(404).json({ error: shippingInfo.error });
+      /**
+       * 503, nao 404, quando a LOJA esta sem coordenadas.
+       *
+       * 404 aqui significa "nao atendemos esse endereco", e e uma resposta
+       * sobre o CLIENTE. Loja sem endereco de origem e defeito de
+       * configuracao: a culpa nao e de quem esta tentando comprar, e a tela
+       * precisa poder dizer coisas diferentes nos dois casos.
+       */
+      const status = "semCoordenadas" in shippingInfo ? 503 : 404;
+      return res.status(status).json({ error: shippingInfo.error });
     }
 
     return res.status(200).json({

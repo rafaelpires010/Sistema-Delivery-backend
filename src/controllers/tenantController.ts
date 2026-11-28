@@ -290,8 +290,9 @@ export const updateTenantInfos = async (req: Request, res: Response) => {
   }
   const { cnpj, telefone, whatsapp, instagram } = req.body;
 
-  console.log(cnpj, telefone, whatsapp, instagram);
-
+  // Coordenadas NAO entram aqui: elas sao o endereco, e moram em
+  // updateTenantEnder. Dois caminhos escrevendo o mesmo campo e a receita
+  // para um sobrescrever o outro com valor velho.
   if (!cnpj && !telefone && !whatsapp && !instagram) {
     return res.status(400).json({
       error: "É necessário fornecer ao menos um campo para atualização.",
@@ -506,9 +507,32 @@ export const updateTenantEnder = async (req: Request, res: Response) => {
     return res.status(400).json({ error: "ID do Tenant inválido." });
   }
 
-  const { cep, rua, cidade, estado, numero, bairro } = req.body;
+  const { cep, rua, cidade, estado, numero, bairro, latitude, longitude } =
+    req.body;
 
-  if (!cep && !rua && !cidade && !estado && !numero && !bairro) {
+  /**
+   * AS COORDENADAS SAO O ENDERECO, e ate aqui nao havia como mexer nelas.
+   *
+   * `createTenantInfo` grava latitude e longitude como 0 e nenhuma rota as
+   * alterava. A loja nascia no meio do Atlantico e ficava la: o frete e
+   * distancia em linha reta ate o cliente, entao NENHUM endereco do Brasil
+   * caia dentro de zona nenhuma, e todo pedido morria em "nao atende a sua
+   * regiao". Corrigir exigia SQL direto no banco.
+   *
+   * O teste e contra `undefined`, nao contra falsy: zero e coordenada
+   * valida (ainda que improvavel), e `!0` apagaria a intencao de grava-la.
+   */
+  const nada =
+    !cep &&
+    !rua &&
+    !cidade &&
+    !estado &&
+    !numero &&
+    !bairro &&
+    latitude === undefined &&
+    longitude === undefined;
+
+  if (nada) {
     return res.status(400).json({
       error: "É necessário fornecer ao menos um campo para atualização.",
     });
@@ -530,6 +554,8 @@ export const updateTenantEnder = async (req: Request, res: Response) => {
       bairro: bairro ?? tenantInfo.bairro,
       cidade: cidade ?? tenantInfo.cidade,
       estado: estado ?? tenantInfo.estado,
+      latitude: latitude ?? tenantInfo.latitude,
+      longitude: longitude ?? tenantInfo.longitude,
     };
 
     const validationResult = updateTenantEndecSchema.safeParse(data);
