@@ -8,6 +8,7 @@ import {
 import { carregarMovimentos } from "../services/financeiro/carregarMovimentos";
 import {
   CATEGORIA_AJUSTE,
+  diaDaConferencia,
   calcularAjuste,
   observacaoDoAjuste,
 } from "../services/financeiro/ajusteDeCaixa";
@@ -1257,18 +1258,21 @@ function saldoValido(bruto: unknown): Prisma.Decimal | null {
 }
 
 /**
- * O saldo realizado ATE HOJE — nao o do periodo que a tela mostra.
+ * O saldo realizado ATE O FIM DE `dia` — nao o do periodo que a tela mostra.
  *
  * A diferenca importa: se o lojista estiver olhando o mes passado, o saldo
- * final daquela tela e o de 31 dias atras. Lancar a diferenca contra ele,
- * com data de hoje, contaria o ajuste duas vezes. A contagem acontece hoje,
- * entao a referencia e hoje, sempre.
+ * final daquela tela e o de 31 dias atras. A referencia do ajuste e sempre
+ * o dia CONFERIDO, e nao o recorte que a tela desenha.
+ *
+ * `hoje` continua entrando a parte, e nao e o mesmo que `dia`: ele decide o
+ * que ja caiu na conta. Venda no cartao de 28/11 com credito em 02/12 nao
+ * estava na gaveta em 28/11, e so vira saldo quando o credito acontece.
  */
-async function saldosDeHoje(tenantId: number, hoje: DiaISO) {
-  const movimentos = await carregarMovimentos(tenantId, hoje, hoje, hoje);
-  // montarFluxo com de=ate=hoje devolve saldoInicial (tudo que ja aconteceu
-  // antes de hoje) somado ao que aconteceu hoje — que e a definicao.
-  const fluxo = montarFluxo(movimentos, hoje, hoje, hoje);
+async function saldosDoDia(tenantId: number, dia: DiaISO, hoje: DiaISO) {
+  const movimentos = await carregarMovimentos(tenantId, dia, dia, hoje);
+  // montarFluxo com de=ate=dia devolve saldoInicial (tudo que ja aconteceu
+  // antes) somado ao que aconteceu no dia — que e a definicao.
+  const fluxo = montarFluxo(movimentos, dia, dia, hoje);
   return {
     total: new Prisma.Decimal(fluxo.saldoFinal),
     dinheiro: new Prisma.Decimal(fluxo.saldoEmDinheiro),
@@ -1286,15 +1290,25 @@ function escopoValido(bruto: unknown): EscopoDoAjuste | null {
 }
 
 export const obterSaldoDoCaixa = async (req: Request, res: Response) => {
+  const h = diaDeHoje();
+
+  // O dia conferido manda na REFERENCIA. Ler o saldo de hoje e lancar o
+  // ajuste em 28/11 compararia duas coisas diferentes, entao a mesma data
+  // que vai no lancamento tem de vir ja nesta leitura.
+  const conferencia = diaDaConferencia(req.query.dia, h);
+  if (!conferencia.ok) {
+    return res.status(400).json({ error: conferencia.erro });
+  }
+
   try {
     const tenant = await tenantDoSlug(req.params.tenantSlug);
     if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
 
-    const h = diaDeHoje();
-    const saldos = await saldosDeHoje(tenant.id, h);
+    const saldos = await saldosDoDia(tenant.id, conferencia.dia, h);
     return res.status(200).json({
       saldo: saldos.total.toFixed(2),
       saldoEmDinheiro: saldos.dinheiro.toFixed(2),
+      dia: conferencia.dia,
       hoje: h,
     });
   } catch (e) {
@@ -1325,12 +1339,18 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
     return res.status(400).json({ error: "Escopo inválido." });
   }
 
+  const h = diaDeHoje();
+  const conferencia = diaDaConferencia(req.body?.dia, h);
+  if (!conferencia.ok) {
+    return res.status(400).json({ error: conferencia.erro });
+  }
+  const dia = conferencia.dia;
+
   try {
     const tenant = await tenantDoSlug(req.params.tenantSlug);
     if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
 
-    const h = diaDeHoje();
-    const saldos = await saldosDeHoje(tenant.id, h);
+    const saldos = await saldosDoDia(tenant.id, dia, h);
     const calculado = escopo === "DINHEIRO" ? saldos.dinheiro : saldos.total;
     const ajuste = calcularAjuste(calculado, contado);
 
@@ -1340,6 +1360,7 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
       return res.status(200).json({
         ajustado: false,
         escopo,
+        dia,
         saldo: calculado.toFixed(2),
         mensagem: "O caixa já bate. Nenhum lançamento foi criado.",
       });
@@ -1369,17 +1390,23 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
         descricao:
           escopo === "DINHEIRO" ? `${CATEGORIA_AJUSTE} (dinheiro)` : CATEGORIA_AJUSTE,
         valor: ajuste.valor,
-        vencimento: dataDoDia(h),
+        // A data e a da CONTAGEM, nao a da digitacao: e no dia conferido
+        // que a gaveta tinha aquele dinheiro. Datar de hoje um ajuste de
+        // sabado deixaria sabado errado para sempre no extrato.
+        vencimento: dataDoDia(dia),
         // Pago na hora: o dinheiro ja esta (ou ja nao esta) na gaveta. Sem
         // `pagoEm` o ajuste entraria como previsto e o saldo seguiria
         // errado — que e exatamente o que se veio corrigir.
-        pagoEm: dataDoDia(h),
+        pagoEm: dataDoDia(dia),
         categoriaId: categoria.id,
         // Ajuste de gaveta PRECISA ser dinheiro: senao ele corrige o saldo
         // total, deixa o da gaveta intacto, e a conferencia de amanha acusa
         // a mesma diferenca de novo, para sempre.
         emDinheiro: escopo === "DINHEIRO",
-        observacao: [observacaoDoAjuste(calculado, contado), observacaoDoLojista]
+        observacao: [
+          observacaoDoAjuste(calculado, contado, dia, h),
+          observacaoDoLojista,
+        ]
           .filter(Boolean)
           .join(" "),
       },
@@ -1389,6 +1416,7 @@ export const ajustarCaixa = async (req: Request, res: Response) => {
     return res.status(201).json({
       ajustado: true,
       escopo,
+      dia,
       id: lancamento.id,
       tipo: ajuste.tipo,
       valor: ajuste.valor.toFixed(2),

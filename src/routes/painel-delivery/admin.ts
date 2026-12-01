@@ -762,9 +762,11 @@ router.post("/:tenantSlug/financeiro/lancamentos", ...fin, criarLancamento);
 router.put("/:tenantSlug/financeiro/lancamentos/:id", ...fin, atualizarLancamento);
 router.delete("/:tenantSlug/financeiro/lancamentos/:id", ...fin, excluirLancamento);
 
-// "Contei o caixa e deu isto." O GET devolve o saldo calculado ATE HOJE —
-// nao o do periodo que a tela estiver mostrando — e o POST lanca a
-// diferenca. A conta refaz no servidor: ver ajustarCaixa.
+// "Contei o caixa e deu isto." O GET devolve o saldo calculado ate o fim do
+// dia conferido (`?dia=`, hoje por omissao) — nao o do periodo que a tela
+// estiver mostrando — e o POST lanca a diferenca naquele mesmo dia. Os dois
+// precisam receber a MESMA data, senao a diferenca sai de uma comparacao
+// entre dias diferentes. A conta refaz no servidor: ver ajustarCaixa.
 router.get("/:tenantSlug/financeiro/caixa/saldo", ...fin, obterSaldoDoCaixa);
 router.post("/:tenantSlug/financeiro/caixa/ajuste", ...fin, ajustarCaixa);
 
