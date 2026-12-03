@@ -782,6 +782,25 @@ export const listarCategorias = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Pró-labore é dinheiro SAINDO. Marcar uma ENTRADA como pró-labore faria a
+ * DRE subtrair do lucro algo que entrou, e o erro seria do tamanho do dobro
+ * do valor — some da receita e aparece como retirada.
+ */
+function proLaboreValido(
+  bruto: unknown,
+  tipo: TipoDeLancamento,
+): { ok: true; valor: boolean } | { ok: false; erro: string } {
+  if (bruto === undefined || bruto === null) return { ok: true, valor: false };
+  if (typeof bruto !== "boolean") {
+    return { ok: false, erro: "proLabore deve ser true ou false." };
+  }
+  if (bruto && tipo !== "SAIDA") {
+    return { ok: false, erro: "Pró-labore é saída de dinheiro, não entrada." };
+  }
+  return { ok: true, valor: bruto };
+}
+
 export const criarCategoria = async (req: Request, res: Response) => {
   const nome = String(req.body?.nome ?? "").trim();
   const tipo = String(req.body?.tipo ?? "") as TipoDeLancamento;
@@ -791,12 +810,15 @@ export const criarCategoria = async (req: Request, res: Response) => {
     return res.status(400).json({ error: "tipo deve ser ENTRADA ou SAIDA." });
   }
 
+  const proLabore = proLaboreValido(req.body?.proLabore, tipo);
+  if (!proLabore.ok) return res.status(400).json({ error: proLabore.erro });
+
   try {
     const tenant = await tenantDoSlug(req.params.tenantSlug);
     if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
 
     const criada = await prisma.categoriaFinanceira.create({
-      data: { tenantId: tenant.id, nome, tipo },
+      data: { tenantId: tenant.id, nome, tipo, proLabore: proLabore.valor },
     });
     return res.status(201).json(criada);
   } catch (e) {
@@ -804,6 +826,67 @@ export const criarCategoria = async (req: Request, res: Response) => {
       return res.status(409).json({ error: "Já existe uma categoria com esse nome." });
     }
     console.error("[financeiro] falha ao criar categoria:", e);
+    return res.status(500).json({ error: "Falha ao salvar a categoria." });
+  }
+};
+
+/**
+ * Muda o nome, o ativo ou a marca de pró-labore de uma categoria.
+ *
+ * PATCH e não PUT: a tela do resultado só manda `proLabore`, e não tem nem
+ * precisa ter o nome da categoria. Um PUT a obrigaria a reenviar o que não
+ * veio mexer, e o campo esquecido voltaria apagado.
+ */
+export const atualizarCategoria = async (req: Request, res: Response) => {
+  const id = inteiroOuNulo(req.params.id);
+  if (id === null) return res.status(400).json({ error: "Categoria inválida." });
+
+  try {
+    const tenant = await tenantDoSlug(req.params.tenantSlug);
+    if (!tenant) return res.status(404).json({ error: "Loja não encontrada." });
+
+    // A categoria é lida ANTES de alterar, e com o tenantId no filtro: sem
+    // isso um id de outra loja passaria pelo update sem nenhum erro.
+    const atual = await prisma.categoriaFinanceira.findFirst({
+      where: { id, tenantId: tenant.id },
+    });
+    if (!atual) return res.status(404).json({ error: "Categoria não encontrada." });
+
+    const dados: Prisma.CategoriaFinanceiraUpdateInput = {};
+
+    if (req.body?.nome !== undefined) {
+      const nome = String(req.body.nome ?? "").trim();
+      if (!nome) return res.status(400).json({ error: "Dê um nome à categoria." });
+      dados.nome = nome;
+    }
+
+    if (req.body?.ativo !== undefined) {
+      if (typeof req.body.ativo !== "boolean") {
+        return res.status(400).json({ error: "ativo deve ser true ou false." });
+      }
+      dados.ativo = req.body.ativo;
+    }
+
+    if (req.body?.proLabore !== undefined) {
+      // Valida contra o tipo GRAVADO, não contra um tipo vindo do corpo: o
+      // tipo não é editável, e aceitá-lo aqui deixaria marcar uma ENTRADA
+      // como pró-labore mandando `tipo: "SAIDA"` junto.
+      const proLabore = proLaboreValido(req.body.proLabore, atual.tipo);
+      if (!proLabore.ok) return res.status(400).json({ error: proLabore.erro });
+      dados.proLabore = proLabore.valor;
+    }
+
+    if (Object.keys(dados).length === 0) {
+      return res.status(400).json({ error: "Nada para alterar." });
+    }
+
+    const salva = await prisma.categoriaFinanceira.update({ where: { id }, data: dados });
+    return res.status(200).json(salva);
+  } catch (e) {
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") {
+      return res.status(409).json({ error: "Já existe uma categoria com esse nome." });
+    }
+    console.error("[financeiro] falha ao atualizar categoria:", e);
     return res.status(500).json({ error: "Falha ao salvar a categoria." });
   }
 };

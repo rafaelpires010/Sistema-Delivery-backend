@@ -158,6 +158,7 @@ import {
   excluirLancamento,
   excluirRegra,
   listarCategorias,
+  atualizarCategoria,
   listarContas,
   listarDespesasFixas,
   listarRegras,
@@ -785,8 +786,14 @@ router.get("/:tenantSlug/financeiro/resultado", ...fin, obterResultado);
 router.get("/:tenantSlug/financeiro/precificacao", ...fin, obterPrecificacao);
 router.put("/:tenantSlug/financeiro/precificacao/parametros", ...fin, salvarParametrosDePreco);
 
+// Categorias do lojista. O PATCH existe por causa de UM campo: `proLabore`,
+// que marca qual categoria e a retirada do dono. A DRE le essa marca para
+// separar o pro-labore das outras despesas — sem ela, a retirada se esconde
+// dentro de "despesas fixas" e nao da para saber se a loja vai mal ou se o
+// dono esta tirando demais.
 router.get("/:tenantSlug/financeiro/categorias", ...fin, listarCategorias);
 router.post("/:tenantSlug/financeiro/categorias", ...fin, criarCategoria);
+router.patch("/:tenantSlug/financeiro/categorias/:id", ...fin, atualizarCategoria);
 
 // Prazo e taxa de cada canal e forma de pagamento: e o que faz a venda no
 // credito virar dinheiro no dia certo e pelo valor certo.

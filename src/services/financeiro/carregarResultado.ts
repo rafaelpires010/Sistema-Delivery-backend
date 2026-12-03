@@ -44,7 +44,8 @@ export async function carregarResultado(
 ): Promise<DadosDoResultado> {
   // Folga de fuso nas pontas: `dataHora_order` e instante em UTC e o dia de
   // caixa e em UTC-3. O corte exato acontece depois, sobre o dia de caixa.
-  const [pedidos, regras, contexto, compras, lancamentos, moldes] = await Promise.all([
+  const [pedidos, regras, contexto, compras, lancamentos, moldes, categoriasProLabore] =
+    await Promise.all([
     prisma.order.findMany({
       where: {
         id_tenant: tenantId,
@@ -90,10 +91,32 @@ export async function carregarResultado(
         tenantId,
         vencimento: { gte: dataDoDia(de), lte: dataDoDia(ate) },
       },
-      select: { tipo: true, valor: true, despesaFixaId: true, competencia: true },
+      select: {
+        tipo: true,
+        valor: true,
+        despesaFixaId: true,
+        competencia: true,
+        categoriaId: true,
+      },
     }),
     prisma.despesaFixa.findMany({ where: { tenantId, ativo: true } }),
+    /**
+     * As categorias que o lojista marcou como pro-labore.
+     *
+     * Nenhuma marcada devolve lista vazia, e ai o pro-labore sai zero — que
+     * e o mesmo numero que sairia antes desta funcionalidade existir. A tela
+     * distingue "nao tirei nada" de "nao disse ainda qual e", porque so ela
+     * sabe se existe categoria marcada.
+     */
+    prisma.categoriaFinanceira.findMany({
+      where: { tenantId, tipo: "SAIDA", proLabore: true },
+      select: { id: true },
+    }),
   ]);
+
+  const idsDeProLabore = new Set(categoriasProLabore.map((c) => c.id));
+  const ehProLabore = (categoriaId: number | null) =>
+    categoriaId !== null && idsDeProLabore.has(categoriaId);
 
   // Só os pedidos cujo DIA DE CAIXA caiu mesmo no período.
   const doPeriodo = pedidos.filter((p) => {
@@ -241,15 +264,40 @@ export async function carregarResultado(
    * dia do pagamento — as duas telas respondem perguntas diferentes.
    */
   const fixasMaterializadas = lancamentos
-    .filter((l) => l.tipo === "SAIDA" && l.despesaFixaId !== null)
+    .filter(
+      (l) =>
+        l.tipo === "SAIDA" && l.despesaFixaId !== null && !ehProLabore(l.categoriaId),
+    )
     .reduce((a, l) => a.add(l.valor), zero);
   const despesasFixas = virtuais
+    .filter((o) => !ehProLabore(o.categoriaId))
     .reduce((a, o) => a.add(o.valor), zero)
     .add(fixasMaterializadas);
 
   const despesasVariaveis = lancamentos
-    .filter((l) => l.tipo === "SAIDA" && l.despesaFixaId === null)
+    .filter(
+      (l) =>
+        l.tipo === "SAIDA" && l.despesaFixaId === null && !ehProLabore(l.categoriaId),
+    )
     .reduce((a, l) => a.add(l.valor), zero);
+
+  /**
+   * O pro-labore some das duas linhas acima e vira a sua.
+   *
+   * Pega os dois jeitos de tira-lo: a retirada mensal cadastrada como divida
+   * fixa (que entra pelo vencimento, paga ou nao, como toda fixa) e a
+   * retirada avulsa digitada na mao. Quem so pega o molde perde o mes em que
+   * o dono tirou um extra; quem so pega o lancamento perde o mes que ainda
+   * nao foi pago — e nos dois casos o dinheiro reaparece como lucro.
+   */
+  const proLabore = virtuais
+    .filter((o) => ehProLabore(o.categoriaId))
+    .reduce((a, o) => a.add(o.valor), zero)
+    .add(
+      lancamentos
+        .filter((l) => l.tipo === "SAIDA" && ehProLabore(l.categoriaId))
+        .reduce((a, l) => a.add(l.valor), zero),
+    );
 
   const outrasReceitas = lancamentos
     .filter((l) => l.tipo === "ENTRADA")
@@ -272,6 +320,7 @@ export async function carregarResultado(
     outrasReceitas,
     despesasFixas,
     despesasVariaveis,
+    proLabore,
     comprasDeInsumo,
     temEstimativa,
   };

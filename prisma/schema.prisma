@@ -953,6 +953,16 @@ model CategoriaFinanceira {
   /// antigo continua mostrando a categoria com que foi classificado.
   ativo Boolean          @default(true)
 
+  /// Esta categoria e o dinheiro que o DONO tira para viver.
+  ///
+  /// Uma marca, e nao um nome reservado: "Pro-labore" renomeado para
+  /// "Retirada do socio" continuaria sendo pro-labore, e uma loja com dois
+  /// socios pode marcar duas categorias. Na DRE isso vira uma linha propria,
+  /// entre o lucro que a loja comporta pagar ao dono e o que sobra depois.
+  ///
+  /// So faz sentido em SAIDA; o controller recusa marcar uma ENTRADA.
+  proLabore Boolean @default(false)
+
   created_at DateTime @default(now())
 
   lancamentos   Lancamento[]

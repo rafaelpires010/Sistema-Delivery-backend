@@ -13,7 +13,21 @@ import { Prisma } from "@prisma/client";
  *   (+) Outras receitas
  *   (-) Despesas fixas ...... aluguel, folha, luz, gas
  *   (-) Despesas variaveis
+ *   = Lucro antes do pro-labore   <- quanto a loja comporta te pagar
+ *   (-) Pro-labore .......... o que o dono tira para viver
  *   = Lucro liquido          <- a margem geral sai daqui
+ *
+ * PRO-LABORE NAO E LUCRO, E E A SEGUNDA LINHA QUE MAIS SE ERRA.
+ *
+ * O dono que tira R$ 5.000 da gaveta todo mes e nao lanca ve uma DRE que
+ * anuncia R$ 5.000 de lucro que ja foi embora — e reinveste um dinheiro que
+ * nao existe. Mas enterrar o pro-labore dentro de "despesas fixas" troca um
+ * erro por outro: ai nao da mais para saber se a loja vai mal ou se o dono
+ * esta tirando demais, porque os dois casos mostram o mesmo lucro pequeno.
+ *
+ * Por isso a linha fica SOZINHA, entre dois lucros. O de cima diz quanto a
+ * loja comporta pagar ao dono; o de baixo, o que sobra para a loja depois
+ * disso. O de cima e um teto: tirar mais do que ele e consumir a loja.
  *
  * COMPRA DE INSUMO NAO E DESPESA, E ESTA E A LINHA QUE MAIS SE ERRA.
  *
@@ -68,6 +82,15 @@ export type EntradaDeResultado = {
   outrasReceitas: Prisma.Decimal;
   despesasFixas: Prisma.Decimal;
   despesasVariaveis: Prisma.Decimal;
+  /**
+   * O que o dono tirou para viver, ja SEPARADO das despesas acima.
+   *
+   * Quem separa e `carregarResultado`, pelas categorias marcadas como
+   * pro-labore. Zero aqui significa "nao tirou nada" OU "ninguem marcou
+   * ainda qual categoria e o pro-labore" — e por isso a tela precisa
+   * perguntar, e nao anunciar lucro como se o dono trabalhasse de graca.
+   */
+  proLabore: Prisma.Decimal;
   /** Informativo, NAO entra na conta. Ver o comentario do topo. */
   comprasDeInsumo: Prisma.Decimal;
 };
@@ -80,6 +103,16 @@ export type Resultado = {
 
   /** `null` quando NENHUM item vendido tem custo conhecido. */
   cmv: string | null;
+  /**
+   * O CMV como fatia do FATURAMENTO, que e como o setor fala dele.
+   *
+   * Sobre a receita BRUTA, e nao a liquida, de proposito: "meu CMV ta em
+   * 32%" so quer dizer alguma coisa contra os 28-35% que o mercado usa como
+   * referencia, e essa referencia e sobre o faturamento. Dividir pela
+   * receita liquida daria um numero maior, incomparavel, e a loja pareceria
+   * pior do que e sem ninguem conseguir dizer por que.
+   */
+  cmvPercentual: string | null;
   /** `false` = algum item vendido nao tem custo conhecido NENHUM. */
   cmvCompleto: boolean;
   /** `true` = os custos conhecidos sao PISOS: o lucro acima e um teto. */
@@ -93,7 +126,15 @@ export type Resultado = {
 
   despesasFixas: string;
   despesasVariaveis: string;
+  /** Ja fora de `despesasFixas` e `despesasVariaveis`, mas dentro do total. */
+  proLabore: string;
+  /** Quanto do faturamento o dono levou. Mesma base do `cmvPercentual`. */
+  proLaborePercentual: string | null;
   totalDespesas: string;
+
+  /** O teto do pro-labore: o que a loja comporta pagar ao dono no periodo. */
+  lucroAntesDoProLabore: string | null;
+  margemAntesDoProLabore: string | null;
 
   lucroLiquido: string | null;
   /** A "margem geral": quanto de cada real vendido virou lucro. */
@@ -148,12 +189,30 @@ export function montarResultado(dados: EntradaDeResultado): Resultado {
   // "lucro" seria a receita inteira — o erro que todo o sistema evita.
   const lucroBruto = cmv === null ? null : receitaLiquida.sub(cmv);
 
-  const totalDespesas = dados.despesasFixas.add(dados.despesasVariaveis);
+  /**
+   * O pro-labore entra no TOTAL de despesas, mesmo saindo da sua linha.
+   *
+   * Ele e despesa: a separacao e de leitura, nao de natureza. Tira-lo do
+   * total faria "despesas fixas + variaveis" deixar de bater com "total de
+   * despesas" na tela, e a primeira coisa que alguem faz ao desconfiar de um
+   * relatorio e somar as linhas a mao.
+   */
+  const totalDespesas = dados.despesasFixas
+    .add(dados.despesasVariaveis)
+    .add(dados.proLabore);
 
-  const lucroLiquido =
+  const lucroAntesDoProLabore =
     lucroBruto === null
       ? null
-      : lucroBruto.add(dados.outrasReceitas).sub(totalDespesas);
+      : lucroBruto
+          .add(dados.outrasReceitas)
+          .sub(dados.despesasFixas)
+          .sub(dados.despesasVariaveis);
+
+  const lucroLiquido =
+    lucroAntesDoProLabore === null
+      ? null
+      : lucroAntesDoProLabore.sub(dados.proLabore);
 
   const receitaTotal = receitaDeVendas.add(dados.outrasReceitas);
 
@@ -162,6 +221,17 @@ export function montarResultado(dados: EntradaDeResultado): Resultado {
       ? null
       : valor.div(receitaTotal).mul(CEM).toFixed(1);
 
+  /**
+   * Custo e retirada se medem contra a VENDA, nao contra a venda mais o que
+   * entrou de outro lugar. Um aluguel de ponto recebido no mes nao barateia
+   * a carne, e somar essa entrada no divisor faria o CMV parecer menor
+   * exatamente no mes em que ela aparece.
+   */
+  const sobreFaturamento = (valor: Prisma.Decimal | null) =>
+    valor === null || receitaDeVendas.lessThanOrEqualTo(0)
+      ? null
+      : valor.div(receitaDeVendas).mul(CEM).toFixed(1);
+
   return {
     receitaDeVendas: receitaDeVendas.toFixed(2),
     deducoes: deducoes.toFixed(2),
@@ -169,6 +239,7 @@ export function montarResultado(dados: EntradaDeResultado): Resultado {
     outrasReceitas: dados.outrasReceitas.toFixed(2),
 
     cmv: cmv ? cmv.toFixed(2) : null,
+    cmvPercentual: sobreFaturamento(cmv),
     cmvCompleto,
     cmvEhPiso: comCusto.some((i) => i.custoIncompleto),
     itensVendidos: dados.itens.length,
@@ -182,7 +253,14 @@ export function montarResultado(dados: EntradaDeResultado): Resultado {
 
     despesasFixas: dados.despesasFixas.toFixed(2),
     despesasVariaveis: dados.despesasVariaveis.toFixed(2),
+    proLabore: dados.proLabore.toFixed(2),
+    proLaborePercentual: sobreFaturamento(dados.proLabore),
     totalDespesas: totalDespesas.toFixed(2),
+
+    lucroAntesDoProLabore: lucroAntesDoProLabore
+      ? lucroAntesDoProLabore.toFixed(2)
+      : null,
+    margemAntesDoProLabore: percentual(lucroAntesDoProLabore),
 
     lucroLiquido: lucroLiquido ? lucroLiquido.toFixed(2) : null,
     margemLiquida: percentual(lucroLiquido),

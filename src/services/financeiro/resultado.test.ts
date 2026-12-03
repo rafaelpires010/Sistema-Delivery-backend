@@ -24,6 +24,7 @@ const entrada = (p: Partial<EntradaDeResultado> = {}): EntradaDeResultado => ({
   outrasReceitas: d(0),
   despesasFixas: d(0),
   despesasVariaveis: d(0),
+  proLabore: d(0),
   comprasDeInsumo: d(0),
   ...p,
 });
@@ -191,5 +192,114 @@ describe("montarResultado", () => {
     );
     expect(r.pedidos).toBe(2);
     expect(r.ticketMedio).toBe("40.00");
+  });
+});
+
+describe("o CMV em percentual", () => {
+  /**
+   * Sobre o faturamento BRUTO. E o unico jeito de a resposta ser comparavel
+   * com os 28-35% que o setor usa como referencia.
+   */
+  it("mede o CMV contra o faturamento, nao contra a receita liquida", () => {
+    const r = montarResultado(
+      entrada({
+        vendas: [{ orderId: 1, bruto: d("1000.00"), taxa: d("200.00") }],
+        itens: [item({ custoTotal: d("320.00") })],
+      }),
+    );
+    expect(r.cmvPercentual).toBe("32.0"); // 320 / 1000, e nao 320 / 800
+  });
+
+  it("outra receita no periodo não barateia o CMV", () => {
+    const comum = {
+      vendas: [{ orderId: 1, bruto: d("1000.00"), taxa: d(0) }],
+      itens: [item({ custoTotal: d("300.00") })],
+    };
+    const sem = montarResultado(entrada(comum));
+    const com = montarResultado(entrada({ ...comum, outrasReceitas: d("1000.00") }));
+    expect(sem.cmvPercentual).toBe("30.0");
+    expect(com.cmvPercentual).toBe("30.0");
+  });
+
+  it("sem custo conhecido não inventa percentual", () => {
+    const r = montarResultado(entrada({ itens: [item({ custoTotal: null })] }));
+    expect(r.cmv).toBeNull();
+    expect(r.cmvPercentual).toBeNull();
+  });
+
+  it("sem faturamento não divide por zero", () => {
+    const r = montarResultado(entrada({ vendas: [], itens: [] }));
+    expect(r.cmv).toBe("0.00");
+    expect(r.cmvPercentual).toBeNull();
+  });
+});
+
+describe("o pró-labore", () => {
+  const mes = (p: Partial<EntradaDeResultado> = {}) =>
+    entrada({
+      vendas: [{ orderId: 1, bruto: d("10000.00"), taxa: d(0) }],
+      itens: [item({ custoTotal: d("3000.00") })],
+      despesasFixas: d("4000.00"),
+      ...p,
+    });
+
+  it("sai da linha de despesas e vira a sua", () => {
+    const r = montarResultado(mes({ proLabore: d("2000.00") }));
+    expect(r.despesasFixas).toBe("4000.00");
+    expect(r.proLabore).toBe("2000.00");
+  });
+
+  /**
+   * Separar e de LEITURA, nao de natureza: quem somar as linhas a mao tem
+   * de chegar no total que a tela mostra.
+   */
+  it("continua dentro do total de despesas", () => {
+    const r = montarResultado(
+      mes({ proLabore: d("2000.00"), despesasVariaveis: d("500.00") }),
+    );
+    expect(r.totalDespesas).toBe("6500.00"); // 4000 + 500 + 2000
+  });
+
+  it("o lucro antes dele é o teto do que a loja comporta pagar", () => {
+    const r = montarResultado(mes({ proLabore: d("2000.00") }));
+    expect(r.lucroAntesDoProLabore).toBe("3000.00"); // 10000 - 3000 - 4000
+    expect(r.lucroLiquido).toBe("1000.00");
+  });
+
+  /**
+   * Tirar mais do que a loja comporta nao e um erro de digitacao, e um fato
+   * sobre o mes. O numero negativo e a resposta.
+   */
+  it("tirar acima do teto deixa o lucro negativo, e não zero", () => {
+    const r = montarResultado(mes({ proLabore: d("5000.00") }));
+    expect(r.lucroAntesDoProLabore).toBe("3000.00");
+    expect(r.lucroLiquido).toBe("-2000.00");
+    expect(r.margemLiquida).toBe("-20.0");
+  });
+
+  it("mede a retirada contra o faturamento", () => {
+    const r = montarResultado(mes({ proLabore: d("1200.00") }));
+    expect(r.proLaborePercentual).toBe("12.0");
+  });
+
+  /**
+   * A loja que ainda nao marcou nenhuma categoria tem de ver exatamente o
+   * mesmo lucro que via antes desta funcionalidade existir.
+   */
+  it("zero não muda nada do que a DRE já respondia", () => {
+    const r = montarResultado(mes());
+    expect(r.proLabore).toBe("0.00");
+    expect(r.lucroAntesDoProLabore).toBe("3000.00");
+    expect(r.lucroLiquido).toBe("3000.00");
+    expect(r.totalDespesas).toBe("4000.00");
+  });
+
+  it("sem CMV conhecido nenhum dos dois lucros é inventado", () => {
+    const r = montarResultado(
+      mes({ itens: [item({ custoTotal: null })], proLabore: d("2000.00") }),
+    );
+    expect(r.lucroAntesDoProLabore).toBeNull();
+    expect(r.lucroLiquido).toBeNull();
+    expect(r.proLabore).toBe("2000.00");
   });
 });
