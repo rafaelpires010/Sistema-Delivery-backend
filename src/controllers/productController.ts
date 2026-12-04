@@ -122,19 +122,37 @@ export const getProductById: RequestHandler = async (
       return res.status(400).json({ message: "ID do produto inválido" });
     }
 
+    // A politica de estoque e do tenant, e o `findFirst` abaixo so navega ate
+    // ele por `tenant: { slug }` sem traze-lo. Por isso carregamos antes.
+    const tenant = await prisma.tenant.findUnique({
+      where: { slug: tenantSlug },
+      select: { id: true, estoqueFechaCardapio: true },
+    });
+
+    if (!tenant) {
+      return res
+        .status(404)
+        .json({ message: "Produto não encontrado ou não acessível" });
+    }
+
+    // Mesmo criterio de getProductsByTenantActive: sem isso a pagina do
+    // produto oferecia o grupo desligado e a opcao esgotada que a lista ja
+    // escondia.
+    const semEstoqueFicaDeFora = filtroDeEstoque(tenant.estoqueFechaCardapio);
+
     // Buscar o produto pelo ID e verificar se pertence ao tenant correto
     const product = await prisma.product.findFirst({
       where: {
         id: id,
-        tenant: {
-          slug: tenantSlug,
-        },
+        id_tenant: tenant.id,
       },
       include: {
         category: true,
         complements: {
+          where: { ativo: true },
           include: {
             items: {
+              where: { product: { ativo: true, ...semEstoqueFicaDeFora } },
               include: {
                 product: {
                   include: {
