@@ -338,6 +338,7 @@ describe("pendenciaObrigatoria", () => {
   it("nomeia o grupo pendente pelo titulo do cliente", /* titulo vence nome */);
   it("cai no nome quando nao ha titulo", /* titulo null */);
   it("ignora o obrigatorio que esta em destaque", /* ja visivel no topo */);
+  it("NAO ignora o obrigatorio marcado destaque que ficou sem itens", /* destaque true + items [] → volta a contar como pendencia */);
   it("conta quantos faltam quando ha mais de um", /* quantosFaltam */);
 });
 
@@ -359,6 +360,12 @@ describe("tituloDoGrupo", () => {
   `(grupo.min_escolha ?? 0) >= 1`. `pendenciaObrigatoria` usa a mesma
   contagem que `areAllRulesMet` já faz em `ProductDetail.tsx:152` — some as
   `quantity` das opções escolhidas e compara com `min_escolha`.
+- **`pendenciaObrigatoria` ignora o grupo apenas se ele estiver no resultado
+  de `gruposEmDestaque`**, não pela bandeira `destaque` sozinha. A razão
+  escrita na spec é "já está visível no topo"; um grupo marcado como
+  destaque mas sem itens não é carrossel nenhum, e ignorá-lo deixaria o
+  cliente com o botão travado e nenhuma explicação — o problema que a meta 4
+  existe para resolver.
 - Comentário no topo explicando por que `destaque` é opcional e por que o
   grupo em destaque vazio não vira carrossel.
 
@@ -561,6 +568,11 @@ ou três produtos, um grupo "Que tal uma bebida?" com `destaque: true` e três
 opções — uma **sem foto** e uma com `precoNoGrupo: 0`, para os dois casos
 difíceis aparecerem na tela de verdade. Idempotente: rodar duas vezes não
 duplica nada.
+
+**Todos os produtos nascem com `ativo: true` e `disponivel: true`,
+explicitamente.** O filtro da Tarefa 2 esconde o que não estiver assim, e o
+script sumiria com exatamente os casos que existe para mostrar. "Sem foto" é
+`img` nulo — não é produto desligado, são coisas diferentes.
 
 - [ ] **Passo 2: Rodar e abrir**
 
