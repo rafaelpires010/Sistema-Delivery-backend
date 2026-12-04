@@ -159,12 +159,19 @@ export const getAllOrders = async (req: Request, res: Response) => {
 };
 
 export const getOrderById = async (req: Request, res: Response) => {
-  const { id } = req.params;
+  const { id, tenantSlug } = req.params;
 
   try {
-    // Verificar se o pedido existe
-    const order = await prisma.order.findUnique({
-      where: { id: Number(id) },
+    /**
+     * O pedido DESTA loja, e nao o pedido de id tal.
+     *
+     * A busca era `where: { id }` — e o id do pedido e global. Qualquer
+     * lojista logado lia o pedido de qualquer outra loja: nome, telefone,
+     * endereco completo do cliente, itens e valor. O id do pedido e um
+     * inteiro sequencial, entao nem era preciso adivinhar.
+     */
+    const order = await prisma.order.findFirst({
+      where: { id: Number(id), tenant: { slug: tenantSlug } },
       include: {
         cupom: true,
         formaPagamento: true,
@@ -717,7 +724,9 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     const updatedOrder = await prisma.$transaction(
       async (tx) => {
         const atualizado = await tx.order.update({
-          where: { id: Number(orderId) },
+          // `id_tenant` no `where`, e nao so o id: a trava da escrita nao
+          // pode depender de a checagem acima ter sido feita.
+          where: { id: Number(orderId), id_tenant: tenant.id },
           data: dataToUpdate,
         });
 

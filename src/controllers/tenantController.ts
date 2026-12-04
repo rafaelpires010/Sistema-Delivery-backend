@@ -214,6 +214,29 @@ export const getAllTenantByUser = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * A loja da rota, ou `null` quando o `:tenantId` nao e o da `:tenantSlug`.
+ *
+ * As cinco telas de configuracao mandam os dois: o slug no caminho e o id da
+ * loja no fim. Ate aqui so o ID contava, e ele e global. O
+ * `exigirMembroDoTenant` amarra o chamador ao SLUG, mas sozinho nao
+ * adiantaria: o lojista da loja A mandaria /admin/loja-a/infos/<id da loja B>
+ * e passaria pelo middleware para reescrever a loja B. Cruzar os dois e o que
+ * fecha isso — e a trava mora na consulta, nao so no middleware, para que uma
+ * rota remontada um dia sem ele continue recusando o id alheio.
+ */
+async function lojaDaRota(
+  tenantSlug: string | undefined,
+  tenantId: number
+): Promise<{ id: number } | null> {
+  if (!tenantSlug || !Number.isInteger(tenantId)) return null;
+
+  return prisma.tenant.findFirst({
+    where: { id: tenantId, slug: tenantSlug },
+    select: { id: true },
+  });
+}
+
 export const updateTenantLayout = async (req: Request, res: Response) => {
   const tenantId = parseInt(req.params.tenantId, 10);
 
@@ -240,9 +263,9 @@ export const updateTenantLayout = async (req: Request, res: Response) => {
   }
 
   try {
-    // Buscar o tenant pelo ID
-    const tenant = await prisma.tenant.findUnique({
-      where: { id: tenantId },
+    // Pelo id E pelo slug: ver lojaDaRota.
+    const tenant = await prisma.tenant.findFirst({
+      where: { id: tenantId, slug: req.params.tenantSlug },
     });
 
     if (!tenant) {
@@ -267,7 +290,9 @@ export const updateTenantLayout = async (req: Request, res: Response) => {
 
     // Atualizar os dados do tenant
     const updatedTenant = await prisma.tenant.update({
-      where: { id: tenantId },
+      // O slug repete no `where` a checagem acima: a escrita nao depende de
+      // a leitura anterior ter sido feita.
+      where: { id: tenantId, slug: req.params.tenantSlug },
       data: validationResult.data, // Dados validados
     });
 
@@ -300,8 +325,14 @@ export const updateTenantInfos = async (req: Request, res: Response) => {
   }
 
   try {
+    // O `:tenantId` so vale se for o da `:tenantSlug` — ver lojaDaRota.
+    const loja = await lojaDaRota(req.params.tenantSlug, tenantId);
+    if (!loja) {
+      return res.status(404).json({ error: "Tenant não encontrado." });
+    }
+
     const tenantInfo = await prisma.tenantInfo.findUnique({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
     });
 
     if (!tenantInfo) {
@@ -324,7 +355,7 @@ export const updateTenantInfos = async (req: Request, res: Response) => {
     }
 
     const updatedTenant = await prisma.tenantInfo.update({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
       data: validationResult.data,
     });
 
@@ -384,8 +415,14 @@ export const updateTenantFunc = async (req: Request, res: Response) => {
   }
 
   try {
+    // O `:tenantId` so vale se for o da `:tenantSlug` — ver lojaDaRota.
+    const loja = await lojaDaRota(req.params.tenantSlug, tenantId);
+    if (!loja) {
+      return res.status(404).json({ error: "Tenant não encontrado." });
+    }
+
     const tenantFunc = await prisma.tenantFuncionamento.findUnique({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
     });
 
     if (!tenantFunc) {
@@ -418,7 +455,7 @@ export const updateTenantFunc = async (req: Request, res: Response) => {
     }
 
     const updatedTenant = await prisma.tenantFuncionamento.update({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
       data: validationResult.data,
     });
 
@@ -470,8 +507,14 @@ export const updateTenantZone = async (req: Request, res: Response) => {
   }
 
   try {
+    // O `:tenantId` so vale se for o da `:tenantSlug` — ver lojaDaRota.
+    const loja = await lojaDaRota(req.params.tenantSlug, tenantId);
+    if (!loja) {
+      return res.status(404).json({ error: "Tenant não encontrado." });
+    }
+
     const tenantZone = await prisma.zone.findUnique({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
     });
 
     if (!tenantZone) {
@@ -497,7 +540,7 @@ export const updateTenantZone = async (req: Request, res: Response) => {
     }
 
     const updatedTenant = await prisma.zone.update({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
       data: validationResult.data,
     });
 
@@ -550,8 +593,14 @@ export const updateTenantEnder = async (req: Request, res: Response) => {
   }
 
   try {
+    // O `:tenantId` so vale se for o da `:tenantSlug` — ver lojaDaRota.
+    const loja = await lojaDaRota(req.params.tenantSlug, tenantId);
+    if (!loja) {
+      return res.status(404).json({ error: "Tenant não encontrado." });
+    }
+
     const tenantInfo = await prisma.tenantInfo.findUnique({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
     });
 
     if (!tenantInfo) {
@@ -578,7 +627,7 @@ export const updateTenantEnder = async (req: Request, res: Response) => {
     }
 
     const updatedTenant = await prisma.tenantInfo.update({
-      where: { tenantId: tenantId },
+      where: { tenantId: loja.id },
       data: validationResult.data,
     });
 

@@ -194,25 +194,42 @@ import {
 
 const router = Router();
 
+/**
+ * O PAR QUE FECHA UMA ROTA DE LOJA.
+ *
+ * O `verifyJWT` prova QUEM esta chamando; o `exigirMembroDoTenant` prova que
+ * esse alguem pertence a loja do `:tenantSlug`. Sozinho, o `verifyJWT` so
+ * garante que o token vale: qualquer lojista logado podia mandar o slug da
+ * loja do vizinho e era atendido, porque os controllers resolvem a loja pelo
+ * slug que o CHAMADOR escolhe.
+ *
+ * Vale para toda rota com `:tenantSlug`. As que nao tem — /signin, /ping e as
+ * de usuario — nao podem usa-lo: nao ha loja na URL para amarrar.
+ */
+const daLoja = [verifyJWT, exigirMembroDoTenant] as const;
+
 //LOGIN
 
+// Aberta de proposito: e aqui que o token nasce.
 router.post("/signin", authTenant.signin);
 
 //Rotas Tenant
 
 router.get("/ping", (req, res) => res.json({ pong: true, admin: true }));
 
-router.get("/:tenantSlug", verifyJWT, getTenantBySlug);
+router.get("/:tenantSlug", ...daLoja, getTenantBySlug);
 
+// SEM :tenantSlug na rota: a lista sai do usuario do token, e e o proprio
+// controller que a escopa por `userId`. Nao ha loja na URL para amarrar.
 router.get("/user/tenants", verifyJWT, getAllTenantByUser);
 
-router.get("/:tenantSlug/products", verifyJWT, getProductsByTenant);
+router.get("/:tenantSlug/products", ...daLoja, getProductsByTenant);
 
-router.get("/:tenantSlug/products/:productId", verifyJWT, getProductById);
+router.get("/:tenantSlug/products/:productId", ...daLoja, getProductById);
 
-router.get("/:tenantSlug/toggleOpenClose", verifyJWT, getTenantOpenClose);
+router.get("/:tenantSlug/toggleOpenClose", ...daLoja, getTenantOpenClose);
 
-router.post("/:tenantSlug/toggleOpenClose", verifyJWT, setTenantOpenClose);
+router.post("/:tenantSlug/toggleOpenClose", ...daLoja, setTenantOpenClose);
 
 /**
  * As cinco telas de configuracao da loja.
@@ -268,7 +285,7 @@ router.put(
 
 //Rotas Categorias
 
-router.get("/:tenantSlug/categories", verifyJWT, getCategoriesByTenant);
+router.get("/:tenantSlug/categories", ...daLoja, getCategoriesByTenant);
 
 /* Antes de "/:categoryId": com a rota dinamica primeiro, "ordem" seria lido
    como um id e cairia no handler errado. */
@@ -279,12 +296,14 @@ router.put(
   reordenarCategorias
 );
 
-router.get("/:tenantSlug/categories/:categoryId", verifyJWT, getCategoryById);
+router.get("/:tenantSlug/categories/:categoryId", ...daLoja, getCategoryById);
 
+// A autenticacao vem antes do `upload`: gravar a imagem no S3 antes de saber
+// quem chama paga o armazenamento de um pedido que vai ser recusado.
 router.post(
   "/:tenantSlug/categories",
+  ...daLoja,
   upload.single("img"),
-  verifyJWT,
   createCategory
 );
 
@@ -298,18 +317,18 @@ router.put(
   updateCategory
 );
 
-router.delete("/:tenantSlug/categories/:categoryId", verifyJWT, deleteCategory);
+router.delete("/:tenantSlug/categories/:categoryId", ...daLoja, deleteCategory);
 
 router.put(
   "/:tenantSlug/categories/:categoryId/toggle-status",
-  verifyJWT,
+  ...daLoja,
   toggleCategoryStatus
 );
 
 //Rotas Order
 
 // Rota para obter todos os pedidos de um tenant específico
-router.get("/:tenantSlug/orders", verifyJWT, getAllOrders);
+router.get("/:tenantSlug/orders", ...daLoja, getAllOrders);
 
 // Balcao: a venda nasce concluida e NAO entra na esteira acima. Exige membro
 // do tenant, nao so JWT — quem registra venda mexe no estoque e no caixa.
@@ -360,13 +379,17 @@ router.post(
 router.get("/:tenantSlug/pedidos/:orderId/nota", verifyJWT, exigirMembroDoTenant, notaDoPedido);
 
 // Rota para criar um novo pedido para um tenant específico
-router.post("/:tenantSlug/order", verifyJWT, createOrder);
+//
+// E a rota do PAINEL. O cliente da vitrine cria pedido por POST
+// /:tenantSlug/orders (routes/orderRouter.ts), que fica fora de /admin e
+// continua aberta a quem nao tem conta.
+router.post("/:tenantSlug/order", ...daLoja, createOrder);
 
 // Rota para obter um pedido do tenant.
-router.get("/:tenantSlug/order/:id", verifyJWT, getOrderById);
+router.get("/:tenantSlug/order/:id", ...daLoja, getOrderById);
 
 // Rota para atualizar o status de um pedido específico
-router.put("/:tenantSlug/order/status/:orderId", verifyJWT, updateOrderStatus);
+router.put("/:tenantSlug/order/status/:orderId", ...daLoja, updateOrderStatus);
 
 //Rotas Products
 
@@ -376,12 +399,12 @@ router.put("/:tenantSlug/order/status/:orderId", verifyJWT, updateOrderStatus);
 
 router.post(
   "/:tenantSlug/products",
+  ...daLoja,
   upload.single("img"),
-  verifyJWT,
   createProduct
 );
 
-router.delete("/:tenantSlug/products/:productId", verifyJWT, deleteProduct);
+router.delete("/:tenantSlug/products/:productId", ...daLoja, deleteProduct);
 
 // Mesmo defeito: o `verifyJWT` no fim deixava qualquer um reescrever preco,
 // nome e foto de qualquer produto de qualquer loja.
@@ -395,7 +418,7 @@ router.put(
 
 router.put(
   "/:tenantSlug/products/:productId/toggle-status",
-  verifyJWT,
+  ...daLoja,
   toggleProductStatus
 );
 
@@ -457,21 +480,25 @@ router.put(
 );
 
 // Rotas para complementos
-router.post("/:tenantSlug/complements/link", verifyJWT, linkComplementToGroup);
+router.post("/:tenantSlug/complements/link", ...daLoja, linkComplementToGroup);
 router.delete(
   "/:tenantSlug/complements/:complementsId/products/:productId",
-  verifyJWT,
+  ...daLoja,
   unlinkComplementFromGroup
 );
+// Esta nao tinha autenticacao NENHUMA — nem o verifyJWT. A vitrine nao a usa:
+// o cardapio publico ja traz os complementos dentro do produto
+// (getProductsByTenantActive), entao fecha-la nao tira nada do cliente.
 router.get(
   "/:tenantSlug/complements/:complementsId/products",
+  ...daLoja,
   getLinkedProducts
 );
 // O preco de uma opcao DENTRO de um grupo: R$ 8,00 avulso, R$ 0,00 no combo.
 // Mora na ligacao e nao no produto, por isso a rota e do par grupo+produto.
 router.put(
   "/:tenantSlug/complements/:complementsId/products/:productId/preco",
-  verifyJWT,
+  ...daLoja,
   definirPrecoDaOpcao
 );
 
@@ -498,80 +525,97 @@ router.get(
   getBannersByTenant
 );
 
-router.delete("/:tenantSlug/banner/:bannerId", verifyJWT, deleteBannerByID);
+router.delete("/:tenantSlug/banner/:bannerId", ...daLoja, deleteBannerByID);
 
 //Rotas Cupom
-router.get("/:tenantSlug/cupons", verifyJWT, getCuponsByTenant);
-router.post("/:tenantSlug/cupons", verifyJWT, createCupom);
-router.put("/:tenantSlug/cupons/:cupomId", verifyJWT, updateCupom);
-router.delete("/:tenantSlug/cupons/:cupomId", verifyJWT, deleteCupom);
+router.get("/:tenantSlug/cupons", ...daLoja, getCuponsByTenant);
+router.post("/:tenantSlug/cupons", ...daLoja, createCupom);
+router.put("/:tenantSlug/cupons/:cupomId", ...daLoja, updateCupom);
+router.delete("/:tenantSlug/cupons/:cupomId", ...daLoja, deleteCupom);
 router.put(
   "/:tenantSlug/cupons/:cupomId/toggle-status",
-  verifyJWT,
+  ...daLoja,
   cupomToggleStatus
 );
 
 //Rotas Campanhas
-router.get("/:tenantSlug/campanhas", verifyJWT, getCampanhasByTenant);
+router.get("/:tenantSlug/campanhas", ...daLoja, getCampanhasByTenant);
 
 router.post(
   "/:tenantSlug/campanhas",
-  verifyJWT,
+  ...daLoja,
   upload.single("img"),
   createCampanha
 );
 
 router.put(
   "/:tenantSlug/campanhas/:campanhaId",
-  verifyJWT,
+  ...daLoja,
   upload.single("img"),
   updateCampanha
 );
 
-router.delete("/:tenantSlug/campanhas/:campanhaId", verifyJWT, deleteCampanha);
+router.delete("/:tenantSlug/campanhas/:campanhaId", ...daLoja, deleteCampanha);
 
-router.get("/:tenantSlug/roles", verifyJWT, getAllRoles);
-router.get("/:tenantSlug/claims", verifyJWT, getAllClaims);
+// Catalogos globais (nao sao dados de loja), mas a rota tem :tenantSlug e a
+// tela que os consome e a de usuarios da loja: fechar junto nao custa nada.
+router.get("/:tenantSlug/roles", ...daLoja, getAllRoles);
+router.get("/:tenantSlug/claims", ...daLoja, getAllClaims);
 
 //USERS
+//
+// As tres rotas sem :tenantSlug abaixo nao tem como usar o
+// exigirMembroDoTenant — nao ha loja na URL para amarrar o chamador. Duas
+// delas se defendem sozinhas (a lista sai do usuario do token; o toggle
+// confere o vinculo de cada tenantId do corpo); /user/:userId NAO se defende
+// e esta anotada na rota.
 router.get("/user/tenants", verifyJWT, findUserTenants);
+// PENDENTE: qualquer usuario logado le qualquer outro por id — nome,
+// e-mail, telefone e a lista de lojas a que ele pertence. O controller nao
+// escopa nada e a rota nao tem :tenantSlug, entao o remedio nao e este
+// middleware: e o controller passar a exigir que o alvo divida alguma loja
+// com quem pergunta. Fica registrado em vez de ser adivinhado aqui.
 router.get("/user/:userId", verifyJWT, findUserById);
-router.get("/:tenantSlug/users", verifyJWT, findUsersWithOrders);
-router.get("/:tenantSlug/usersTenant", verifyJWT, findUsersByLoggedUserTenants);
-router.post("/:tenantSlug/users", verifyJWT, createUser);
+router.get("/:tenantSlug/users", ...daLoja, findUsersWithOrders);
+router.get(
+  "/:tenantSlug/usersTenant",
+  ...daLoja,
+  findUsersByLoggedUserTenants
+);
+router.post("/:tenantSlug/users", ...daLoja, createUser);
 router.put("/users/:userId/toggle-status", verifyJWT, toggleUserStatus);
 
 // Rotas Vendas
-router.post("/:tenantSlug/vendas", verifyJWT, createVenda);
-router.put("/:tenantSlug/vendas/:vendaId/status", verifyJWT, alteraStatusVenda);
-router.put("/:tenantSlug/vendas/:orderId/confirmar", verifyJWT, confirmaVenda);
-router.put("/:tenantSlug/vendas/:id/cancelar", verifyJWT, cancelarVenda);
+router.post("/:tenantSlug/vendas", ...daLoja, createVenda);
+router.put("/:tenantSlug/vendas/:vendaId/status", ...daLoja, alteraStatusVenda);
+router.put("/:tenantSlug/vendas/:orderId/confirmar", ...daLoja, confirmaVenda);
+router.put("/:tenantSlug/vendas/:id/cancelar", ...daLoja, cancelarVenda);
 
 // Rotas Relatórios
-router.get("/:tenantSlug/relatorios", verifyJWT, getRelatorioByData);
-router.get("/:tenantSlug/resumo-relatorio", verifyJWT, getResumoRelatorio);
-router.get("/:tenantSlug/dashboard", verifyJWT, getDashboardData);
+router.get("/:tenantSlug/relatorios", ...daLoja, getRelatorioByData);
+router.get("/:tenantSlug/resumo-relatorio", ...daLoja, getResumoRelatorio);
+router.get("/:tenantSlug/dashboard", ...daLoja, getDashboardData);
 
 // Rotas Formas de Pagamento
-router.get("/:tenantSlug/formas-pagamento", verifyJWT, getAllFormasPagamento);
+router.get("/:tenantSlug/formas-pagamento", ...daLoja, getAllFormasPagamento);
 router.post(
   "/:tenantSlug/formas-pagamento",
-  verifyJWT,
+  ...daLoja,
   criarNovaFormaPagamento
 );
 router.put(
   "/:tenantSlug/formas-pagamento/:formaPagamentoId",
-  verifyJWT,
+  ...daLoja,
   editarFormaPagamento
 );
 router.delete(
   "/:tenantSlug/formas-pagamento/:formaPagamentoId",
-  verifyJWT,
+  ...daLoja,
   deletarFormaPagamento
 );
 router.put(
   "/:tenantSlug/formas-pagamento/:formaPagamentoId/toggle-status",
-  verifyJWT,
+  ...daLoja,
   toggleFormaPagamentoStatus
 );
 

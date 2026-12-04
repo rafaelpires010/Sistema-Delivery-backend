@@ -123,9 +123,10 @@ export const updateCupom: RequestHandler = async (
       return res.status(400).json({ error: validatedData.error });
     }
 
-    // Atualizar cupom
+    // Atualizar cupom. `tenantId` no `where`, e nao so o id: a trava da
+    // escrita nao pode depender de a checagem acima ter sido feita.
     const updatedCupom = await prisma.cupons.update({
-      where: { id: parseInt(cupomId) },
+      where: { id: parseInt(cupomId), tenantId: tenant.id },
       data: validatedData.data,
     });
 
@@ -166,9 +167,10 @@ export const deleteCupom: RequestHandler = async (
       return res.status(404).json({ error: "Cupom não encontrado" });
     }
 
-    // Deletar cupom
+    // Deletar cupom. O `tenantId` repete a checagem acima dentro da
+    // propria escrita: apagar o cupom de outra loja seria irreversivel.
     await prisma.cupons.delete({
-      where: { id: parseInt(cupomId) },
+      where: { id: parseInt(cupomId), tenantId: tenant.id },
     });
 
     res.json({ message: "Cupom deletado com sucesso" });
@@ -210,7 +212,9 @@ export const cupomToggleStatus: RequestHandler = async (
 
     // Inverter o status atual do cupom
     const updatedCupom = await prisma.cupons.update({
-      where: { id: parseInt(cupomId) },
+      // `tenantId` tambem aqui: ligar ou desligar o cupom do vizinho muda o
+      // que os clientes dele conseguem usar.
+      where: { id: parseInt(cupomId), tenantId: tenant.id },
       data: {
         ativo: !cupom.ativo,
       },

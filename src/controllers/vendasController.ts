@@ -129,10 +129,12 @@ export const alteraStatusVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda
+    // Atualiza o status da venda. `tenantId` no `where`, e nao so o id: a
+    // trava da escrita nao pode depender de a checagem acima ter sido feita.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         id: Number(vendaId),
+        tenantId: venda.tenantId,
       },
       data: {
         status,
@@ -219,10 +221,12 @@ export const confirmaVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda e o operador
+    // Atualiza o status da venda e o operador. `tenantId` no `where`
+    // tambem, e nao so o pedido.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         orderId: Number(orderId),
+        tenantId: venda.tenantId,
       },
       data: {
         status: "ACEITO",
@@ -317,10 +321,12 @@ export const cancelarVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda para CANCELADA
+    // Atualiza o status da venda para CANCELADA. `tenantId` no `where`
+    // tambem: cancelar a venda do vizinho mexeria no caixa dele.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         id: Number(id),
+        tenantId: venda.tenantId,
       },
       data: {
         status: "CANCELADA",
