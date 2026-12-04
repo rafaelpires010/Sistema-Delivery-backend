@@ -128,13 +128,47 @@ export const getAllComplementsGroups = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * O grupo DESTA loja, ou `null`.
+ *
+ * O id do grupo e global e chega pela URL, assim como o slug: cruzar os dois
+ * e o que impede uma loja de alcancar o grupo de outra. O middleware
+ * `exigirMembroDoTenant` barra o pedido antes de chegar aqui, mas a trava
+ * mora tambem na consulta — uma rota remontada um dia sem o middleware
+ * continuaria recusando o id alheio em vez de reescrever a loja do vizinho.
+ */
+async function grupoDaLoja(
+  tenantSlug: string | undefined,
+  groupId: number
+): Promise<{ id: number; id_tenant: number; ativo: boolean } | null> {
+  if (!tenantSlug || !Number.isInteger(groupId)) return null;
+
+  const tenant = await prisma.tenant.findUnique({
+    where: { slug: tenantSlug },
+    select: { id: true },
+  });
+  if (!tenant) return null;
+
+  return prisma.complements.findFirst({
+    where: { id: groupId, id_tenant: tenant.id },
+    select: { id: true, id_tenant: true, ativo: true },
+  });
+}
+
 // Obter um grupo de complementos específico
 export const getComplementsGroupById = async (req: Request, res: Response) => {
-  const { groupId } = req.params;
+  const { groupId, tenantSlug } = req.params;
 
   try {
+    const doTenant = await grupoDaLoja(tenantSlug, parseInt(groupId));
+    if (!doTenant) {
+      return res
+        .status(404)
+        .json({ error: "Grupo de complementos não encontrado" });
+    }
+
     const group = await prisma.complements.findUnique({
-      where: { id: parseInt(groupId) },
+      where: { id: doTenant.id },
       include: {
         items: true,
         tenant: true,
@@ -158,7 +192,7 @@ export const getComplementsGroupById = async (req: Request, res: Response) => {
 
 // Atualizar um grupo de complementos
 export const updateComplementsGroup = async (req: Request, res: Response) => {
-  const { groupId } = req.params;
+  const { groupId, tenantSlug } = req.params;
   const { nome, titulo, min_escolha, max_escolha, max_por_opcao, destaque, ativo } = req.body;
 
   const dataToUpdate: any = {};
@@ -178,8 +212,17 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
   if (ativo !== undefined) dataToUpdate.ativo = ativo;
 
   try {
+    const doTenant = await grupoDaLoja(tenantSlug, parseInt(groupId));
+    if (!doTenant) {
+      return res
+        .status(404)
+        .json({ error: "Grupo de complementos não encontrado" });
+    }
+
     const updatedGroup = await prisma.complements.update({
-      where: { id: parseInt(groupId) },
+      // `id_tenant` no `where`, e nao so o id: a trava da escrita nao pode
+      // depender de a checagem acima ter sido feita.
+      where: { id: doTenant.id, id_tenant: doTenant.id_tenant },
       data: dataToUpdate,
       include: {
         items: true,
@@ -198,17 +241,28 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
 
 // Deletar um grupo de complementos
 export const deleteComplementsGroup = async (req: Request, res: Response) => {
-  const { groupId } = req.params;
+  const { groupId, tenantSlug } = req.params;
 
   try {
+    const doTenant = await grupoDaLoja(tenantSlug, parseInt(groupId));
+    if (!doTenant) {
+      return res
+        .status(404)
+        .json({ error: "Grupo de complementos não encontrado" });
+    }
+
     // Primeiro, deletar todos os itens associados ao grupo
     await prisma.complement.deleteMany({
-      where: { complementsId: parseInt(groupId) },
+      where: {
+        complementsId: doTenant.id,
+        complements: { id_tenant: doTenant.id_tenant },
+      },
     });
 
-    // Depois, deletar o grupo
+    // Depois, deletar o grupo. O `id_tenant` repete a checagem acima dentro
+    // da propria escrita: apagar o grupo de outra loja seria irreversivel.
     await prisma.complements.delete({
-      where: { id: parseInt(groupId) },
+      where: { id: doTenant.id, id_tenant: doTenant.id_tenant },
     });
 
     res.status(204).send();
@@ -262,7 +316,9 @@ export const toggleComplementsGroupStatus = async (
     }
 
     const atualizado = await prisma.complements.update({
-      where: { id: groupId },
+      // O `id_tenant` repete no `where` o filtro do `findFirst` acima: a
+      // escrita nao fica dependendo de a leitura anterior ter sido feita.
+      where: { id: groupId, id_tenant: tenant.id },
       data: { ativo: !grupo.ativo },
     });
 
@@ -368,7 +424,8 @@ export const definirProdutosDoGrupo = async (req: Request, res: Response) => {
     }
 
     await prisma.complements.update({
-      where: { id: grupo.id },
+      // O `id_tenant` repete no `where` o filtro do `findFirst` acima.
+      where: { id: grupo.id, id_tenant: tenant.id },
       data: { products: { set: productIds.map((id) => ({ id })) } },
     });
 

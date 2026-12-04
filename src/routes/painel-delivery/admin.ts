@@ -335,9 +335,9 @@ router.put("/:tenantSlug/order/status/:orderId", verifyJWT, updateOrderStatus);
 
 //Rotas Products
 
-router.get("/:tenantSlug/products", verifyJWT, getProductsByTenant);
-
-router.get("/:tenantSlug/products/:productId", verifyJWT, getProductById);
+// As duas leituras de produto ja estao registradas la em cima; o Express
+// atende sempre a primeira, entao um segundo registro identico aqui era
+// codigo morto que so dava a impressao de haver duas rotas diferentes.
 
 router.post(
   "/:tenantSlug/products",
@@ -364,13 +364,39 @@ router.put(
 //Rotas Complements
 
 // Rotas para grupos de complementos
-router.post("/:tenantSlug/groups", verifyJWT, createComplementsGroup);
-router.get("/:tenantSlug/groups", verifyJWT, getAllComplementsGroups);
-router.get("/:tenantSlug/groups/:groupId", verifyJWT, getComplementsGroupById);
-router.put("/:tenantSlug/groups/:groupId", verifyJWT, updateComplementsGroup);
+//
+// `exigirMembroDoTenant` em TODAS: o id do grupo e global e vem da URL, e o
+// verifyJWT sozinho so prova que o token e valido — nao que quem o traz e
+// desta loja. Sem o middleware, qualquer lojista logado reescrevia o grupo
+// de qualquer outra loja mandando o proprio slug com o id alheio.
+router.post(
+  "/:tenantSlug/groups",
+  verifyJWT,
+  exigirMembroDoTenant,
+  createComplementsGroup
+);
+router.get(
+  "/:tenantSlug/groups",
+  verifyJWT,
+  exigirMembroDoTenant,
+  getAllComplementsGroups
+);
+router.get(
+  "/:tenantSlug/groups/:groupId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  getComplementsGroupById
+);
+router.put(
+  "/:tenantSlug/groups/:groupId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  updateComplementsGroup
+);
 router.delete(
   "/:tenantSlug/groups/:groupId",
   verifyJWT,
+  exigirMembroDoTenant,
   deleteComplementsGroup
 );
 // Mesmo formato de /products/:id/toggle-status e /categories/:id/toggle-status:
@@ -378,6 +404,7 @@ router.delete(
 router.put(
   "/:tenantSlug/groups/:groupId/toggle-status",
   verifyJWT,
+  exigirMembroDoTenant,
   toggleComplementsGroupStatus
 );
 
@@ -387,6 +414,7 @@ router.put(
 router.put(
   "/:tenantSlug/groups/:groupId/produtos",
   verifyJWT,
+  exigirMembroDoTenant,
   definirProdutosDoGrupo
 );
 

@@ -138,6 +138,40 @@ describe("getProductById só oferece o que está no ar", () => {
     expect(res.body.complements[0].items).toHaveLength(1);
   });
 
+  /**
+   * O produto da outra loja nao vaza pelo slug desta.
+   *
+   * O `id` do produto e global e vem da URL: sem o `id_tenant` no `where`,
+   * trocar so o numero na barra de enderecos entregaria o cardapio inteiro
+   * do vizinho — nome, preco e os grupos que ele oferece.
+   */
+  it("produto de outra loja responde 404", async () => {
+    await cenario(true);
+    const outra = await prismaTest.tenant.upsert({
+      where: { slug: "test-produto-outra-loja" },
+      update: {},
+      create: {
+        slug: "test-produto-outra-loja",
+        nome: "O",
+        main_color: "#000",
+        OnClose: false,
+      },
+    });
+    await prismaTest.product.deleteMany({ where: { id_tenant: outra.id } });
+    await prismaTest.category.deleteMany({ where: { id_tenant: outra.id } });
+    const cat = await prismaTest.category.create({
+      data: { id_tenant: outra.id, nome: "Cat" },
+    });
+    const alheio = await prismaTest.product.create({
+      data: { id_tenant: outra.id, id_category: cat.id, nome: "Da outra loja", preco: 10 },
+    });
+
+    // A requisicao vai com o slug da PRIMEIRA loja.
+    const res = await buscar(alheio.id);
+    expect(res.statusCode).toBe(404);
+    expect(res.body?.nome).toBeUndefined();
+  });
+
   it("tenant inexistente continua 404", async () => {
     const res = mockRes();
     await getProductById(
