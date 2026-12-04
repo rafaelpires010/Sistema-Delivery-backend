@@ -9,6 +9,7 @@
     "start": "node dist/server.js",
     "seed": "ts-node src/seed.ts",
     "estoque:recalcular": "ts-node src/scripts/recalcularDisponibilidadeDeTodos.ts",
+    "loja-teste:criar": "ts-node src/scripts/criarLojaDeTeste.ts",
     "vercel-build": "npx prisma migrate deploy && npx prisma generate",
     "test": "vitest run",
     "test:watch": "vitest"
