@@ -306,6 +306,10 @@ model Complements {
   /// `null` ou 1 = sem repeticao. O item (`Complement.max_escolha`) pode
   /// sobrescrever caso um dia haja tela para isso; hoje o grupo e quem manda.
   max_por_opcao      Int?
+  /// So APARENCIA: no cardapio o grupo vira carrossel de cartoes grandes em
+  /// vez de lista compacta. Preco, estoque, comanda e regras de escolha
+  /// continuam identicos aos de qualquer grupo.
+  destaque           Boolean   @default(false)
   ifoodOptionGroupId String?
   products           Product[]
   items              Complement[]

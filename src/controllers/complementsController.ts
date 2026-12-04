@@ -37,7 +37,7 @@ function textoOuNulo(valor: unknown): string | null {
 // Criar um novo grupo de complementos
 export const createComplementsGroup = async (req: Request, res: Response) => {
   const {
-    nome, titulo, min_escolha, max_escolha, max_por_opcao, ativo = true,
+    nome, titulo, min_escolha, max_escolha, max_por_opcao, destaque, ativo = true,
   } = req.body;
   const tenantSlug = req.params.tenantSlug;
 
@@ -68,6 +68,8 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
         min_escolha: min_escolha ? parseInt(min_escolha) : 0,
         max_escolha: max_escolha ? parseInt(max_escolha) : 1,
         max_por_opcao: repeticao(max_por_opcao),
+        // Formulario manda booleano como string; so "true" liga.
+        destaque: destaque === true || destaque === "true",
         ativo,
         tenant: {
           connect: {
@@ -157,7 +159,7 @@ export const getComplementsGroupById = async (req: Request, res: Response) => {
 // Atualizar um grupo de complementos
 export const updateComplementsGroup = async (req: Request, res: Response) => {
   const { groupId } = req.params;
-  const { nome, titulo, min_escolha, max_escolha, max_por_opcao, ativo } = req.body;
+  const { nome, titulo, min_escolha, max_escolha, max_por_opcao, destaque, ativo } = req.body;
 
   const dataToUpdate: any = {};
   if (nome) dataToUpdate.nome = nome;
@@ -168,6 +170,9 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
     dataToUpdate.min_escolha = parseInt(min_escolha);
   if ("max_por_opcao" in req.body)
     dataToUpdate.max_por_opcao = repeticao(max_por_opcao);
+  // Ausente nao mexe: salvar so o nome nao tira o grupo da vitrine.
+  if ("destaque" in req.body)
+    dataToUpdate.destaque = destaque === true || destaque === "true";
   if (max_escolha !== undefined)
     dataToUpdate.max_escolha = parseInt(max_escolha);
   if (ativo !== undefined) dataToUpdate.ativo = ativo;
