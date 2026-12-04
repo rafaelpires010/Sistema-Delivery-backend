@@ -70,7 +70,7 @@ atribuído à tarefa dona do código.
 
 ---
 
-### Tarefa 1: Backend — coluna `destaque` e sua gravação
+### Task 1: Backend — coluna `destaque` e sua gravação
 
 Repositório: `Sistema-Delivery-backend`
 
@@ -147,7 +147,7 @@ git commit -m "feat: grupo de complementos pode ser marcado como destaque"
 
 ---
 
-### Tarefa 2: Backend — a página do produto para de oferecer o indisponível
+### Task 2: Backend — a página do produto para de oferecer o indisponível
 
 Repositório: `Sistema-Delivery-backend`
 
@@ -215,7 +215,7 @@ git commit -m "fix: pagina do produto nao oferece grupo desligado nem opcao esgo
 
 ---
 
-### Tarefa 3: Painel — o interruptor do destaque
+### Task 3: Painel — o interruptor do destaque
 
 Repositório: `purple-delivery-dashboard`
 
@@ -269,7 +269,7 @@ git commit -m "feat: interruptor de vitrine no grupo de complementos"
 
 ---
 
-### Tarefa 4: Loja — vitest, tipo e a lógica que decide a tela
+### Task 4: Loja — vitest, tipo e a lógica que decide a tela
 
 Repositório: `delivery-hub-multitenant`. **Este repositório não tem teste
 nenhum hoje** — nem dependência, nem script, nem um `*.test.*`. Esta tarefa
@@ -382,7 +382,7 @@ git commit -m "feat: logica da vitrine do produto, com o primeiro teste da loja"
 
 ---
 
-### Tarefa 5: Loja — o carrossel
+### Task 5: Loja — o carrossel
 
 Repositório: `delivery-hub-multitenant`
 
@@ -474,7 +474,7 @@ git commit -m "feat: carrossel de sugestoes com cartoes grandes"
 
 ---
 
-### Tarefa 6: Loja — montar a vitrine na página e consertar o aviso
+### Task 6: Loja — montar a vitrine na página e consertar o aviso
 
 Repositório: `delivery-hub-multitenant`
 
@@ -553,7 +553,7 @@ git commit -m "feat: vitrine no topo da pagina do produto, com aviso do obrigato
 
 ---
 
-### Tarefa 7: Loja de teste descartável
+### Task 7: Loja de teste descartável
 
 Não existe tenant de homologação, e a Ilma's atende cliente de verdade.
 
