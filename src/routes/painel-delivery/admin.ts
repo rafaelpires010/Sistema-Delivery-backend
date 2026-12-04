@@ -214,25 +214,57 @@ router.get("/:tenantSlug/toggleOpenClose", verifyJWT, getTenantOpenClose);
 
 router.post("/:tenantSlug/toggleOpenClose", verifyJWT, setTenantOpenClose);
 
-//edição do layout
+/**
+ * As cinco telas de configuracao da loja.
+ *
+ * O `verifyJWT` estava registrado DEPOIS do controller. O Express chama os
+ * handlers na ordem em que foram dados: o controller respondia, e a resposta
+ * ja enviada fazia o `verifyJWT` nunca barrar nada. As cinco rotas ficaram
+ * abertas para qualquer um na internet — logo, horario, zona de entrega,
+ * preco do frete e endereco da loja eram reescritos sem token nenhum.
+ *
+ * O `upload` tambem vem depois da autenticacao: subir a imagem antes de
+ * saber quem e o chamador paga o S3 de um pedido que vai ser recusado.
+ */
 router.put(
   "/:tenantSlug/layout/:tenantId",
+  verifyJWT,
+  exigirMembroDoTenant,
   upload.single("img"),
-  updateTenantLayout,
-  verifyJWT
+  updateTenantLayout
 );
 
 //edição das Informações
-router.put("/:tenantSlug/infos/:tenantId", updateTenantInfos, verifyJWT);
+router.put(
+  "/:tenantSlug/infos/:tenantId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  updateTenantInfos
+);
 
 //edição das Zonas de entrega
-router.put("/:tenantSlug/zones/:tenantId", updateTenantZone, verifyJWT);
+router.put(
+  "/:tenantSlug/zones/:tenantId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  updateTenantZone
+);
 
 //edição dos horarios de funcionamento
-router.put("/:tenantSlug/funcionamento/:tenantId", updateTenantFunc, verifyJWT);
+router.put(
+  "/:tenantSlug/funcionamento/:tenantId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  updateTenantFunc
+);
 
 //edição do endereço
-router.put("/:tenantSlug/endereco/:tenantId", updateTenantEnder, verifyJWT);
+router.put(
+  "/:tenantSlug/endereco/:tenantId",
+  verifyJWT,
+  exigirMembroDoTenant,
+  updateTenantEnder
+);
 
 //Rotas Categorias
 
@@ -256,11 +288,14 @@ router.post(
   createCategory
 );
 
+// Mesmo defeito das rotas de configuracao: o `verifyJWT` vinha depois do
+// controller e nunca chegava a rodar.
 router.put(
   "/:tenantSlug/categories/:categoryId",
+  verifyJWT,
+  exigirMembroDoTenant,
   upload.single("img"),
-  updateCategory,
-  verifyJWT
+  updateCategory
 );
 
 router.delete("/:tenantSlug/categories/:categoryId", verifyJWT, deleteCategory);
@@ -348,11 +383,14 @@ router.post(
 
 router.delete("/:tenantSlug/products/:productId", verifyJWT, deleteProduct);
 
+// Mesmo defeito: o `verifyJWT` no fim deixava qualquer um reescrever preco,
+// nome e foto de qualquer produto de qualquer loja.
 router.put(
   "/:tenantSlug/products/:productId",
+  verifyJWT,
+  exigirMembroDoTenant,
   upload.single("img"),
-  updateProduct,
-  verifyJWT
+  updateProduct
 );
 
 router.put(
@@ -438,9 +476,27 @@ router.put(
 );
 
 //Rotas Banner
-router.post("/:tenantSlug/banners", upload.single("img"), addBanner, verifyJWT);
+//
+// O POST era um upload de arquivo SEM autenticacao: o `verifyJWT` no fim da
+// lista nunca rodava, entao qualquer um na internet gravava imagem no bucket
+// da loja e a punha no topo do cardapio. A autenticacao vem antes do
+// `upload` justamente para que o arquivo nem chegue ao S3.
+router.post(
+  "/:tenantSlug/banners",
+  verifyJWT,
+  exigirMembroDoTenant,
+  upload.single("img"),
+  addBanner
+);
 
-router.get("/:tenantSlug/banners", getBannersByTenant, verifyJWT);
+// A vitrine tem a sua propria leitura publica de banners (routes/bannerRoute).
+// Esta aqui e a do painel e fica fechada como as demais.
+router.get(
+  "/:tenantSlug/banners",
+  verifyJWT,
+  exigirMembroDoTenant,
+  getBannersByTenant
+);
 
 router.delete("/:tenantSlug/banner/:bannerId", verifyJWT, deleteBannerByID);
 
