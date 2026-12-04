@@ -358,8 +358,8 @@ describe("tituloDoGrupo", () => {
   `undefined`, é falso, e a página renderiza como hoje.
 - `src/lib/vitrineDoProduto.ts`: as funções acima. `grupoEhObrigatorio` é
   `(grupo.min_escolha ?? 0) >= 1`. `pendenciaObrigatoria` usa a mesma
-  contagem que `areAllRulesMet` já faz em `ProductDetail.tsx:152` — some as
-  `quantity` das opções escolhidas e compara com `min_escolha`.
+  contagem que `areAllRulesMet` já faz em `ProductDetail.tsx:152` — conta as
+  OPÇÕES DISTINTAS escolhidas (`selection.length`) e compara com `min_escolha`. NÃO somar `quantity`: duas Cocas iguais não satisfazem um mínimo de duas opções, e o aviso tem de concordar com o botão.
 - **`pendenciaObrigatoria` ignora o grupo apenas se ele estiver no resultado
   de `gruposEmDestaque`**, não pela bandeira `destaque` sozinha. A razão
   escrita na spec é "já está visível no topo"; um grupo marcado como
