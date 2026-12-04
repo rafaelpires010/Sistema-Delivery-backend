@@ -97,7 +97,18 @@ export const signup: RequestHandler = async (req, res) => {
 export const signin: RequestHandler = async (req, res) => {
   const safeData = signinSchema.safeParse(req.body);
   if (!safeData.success) {
-    return res.json({ error: safeData.error.flatten().fieldErrors });
+    // 400, e NAO 200 com um objeto.
+    //
+    // Antes isto respondia `res.json({ error: fieldErrors })` sem status: o
+    // Express mandava 200, o axios da tela nao lancava, e o `catch` que
+    // mostraria a mensagem nunca rodava. A tela entao seguia como se o login
+    // tivesse dado certo, achava `token` indefinido e caia num erro
+    // generico que nao dizia nada. Um e-mail digitado errado virava
+    // "ocorreu um erro, tente novamente".
+    //
+    // O texto e o MESMO de senha errada, de proposito: dizer "este e-mail
+    // nao existe" entrega a quem tenta adivinhar quais contas existem.
+    return res.status(400).json({ error: "Dados inválidos" });
   }
 
   const user = await findUserByEmail(safeData.data.email);

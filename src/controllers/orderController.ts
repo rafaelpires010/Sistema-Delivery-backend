@@ -10,6 +10,7 @@ import { estornarPedido } from "../services/estoque/estornarPedido";
 import { ORIGEM_BALCAO } from "../services/balcao/vendaDeBalcao";
 import { notificarIfood } from "../services/ifood/notificarIfood";
 import { mudancaManualPermitida } from "../services/ifood/mudancaManual";
+import { mudancaDeStatusPermitida } from "../services/pedidos/statusTerminal";
 
 const prisma = new PrismaClient();
 const GUEST_ORDER_SECRET =
@@ -671,6 +672,15 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
       });
     }
 
+    // Pedido cancelado nao volta. A defesa precisa morar AQUI, e nao na
+    // tela: o painel aberto em duas abas tem duas copias do mesmo pedido, e
+    // a aba que nao cancelou continua oferecendo "Iniciar Preparo" sobre uma
+    // copia velha. Esconder o botao ajuda; so o servidor decide.
+    const veredicto = mudancaDeStatusPermitida(orderExists.status, status);
+    if (!veredicto.ok) {
+      return res.status(409).json({ error: veredicto.motivo });
+    }
+
     const dataToUpdate: any = {
       status,
       statuses: {
@@ -721,6 +731,48 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     );
 
     console.log("Status do pedido atualizado com sucesso:", updatedOrder);
+
+    /**
+     * Avisa TODAS as telas abertas desta loja.
+     *
+     * O painel ja escutava `order_updated` — e para de tocar o alarme assim
+     * que o pedido sai de `received`, e troca a copia que tem em memoria.
+     * O que faltava era alguem emitir: so `new_order` era enviado, nunca
+     * este. Entao, com duas abas abertas, aceitar o pedido numa deixava a
+     * outra tocando indefinidamente sobre uma copia congelada no momento em
+     * que ela carregou.
+     *
+     * Depois do commit, pelo mesmo motivo do `new_order`: so se anuncia o
+     * que ja e verdade no banco. Um rollback depois do aviso deixaria as
+     * outras abas mostrando um status que nunca existiu.
+     *
+     * O payload e o pedido INTEIRO, com os mesmos includes da listagem,
+     * porque o ouvinte substitui o objeto antigo por este. Mandar so
+     * `{ id, status }` apagaria itens, cliente e endereco do card.
+     */
+    const io = req.app.get("socketio");
+    if (io) {
+      try {
+        const completo = await prisma.order.findUnique({
+          where: { id: Number(orderId) },
+          include: ORDER_INCLUDE,
+        });
+
+        if (completo) {
+          const { order_user, ...resto } = completo;
+          io.to(`tenant-${tenant.id}`).emit("order_updated", {
+            ...resto,
+            user: completo.user || order_user || null,
+          });
+        }
+      } catch (erroDoSocket) {
+        // A mudanca de status JA ACONTECEU. Falhar aqui pode deixar outra
+        // aba desatualizada por um tempo, o que e ruim; devolver erro ao
+        // operador por causa disso seria pior, porque ele tentaria de novo
+        // uma acao que ja deu certo.
+        console.error("Falha ao emitir order_updated:", erroDoSocket);
+      }
+    }
 
     // Depois do commit, pelo mesmo motivo do socket: so da para avisar o
     // iFood de algo que ja e verdade no nosso banco. notificarIfood nao

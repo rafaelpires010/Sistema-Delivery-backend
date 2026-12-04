@@ -11,7 +11,12 @@ export const signin: RequestHandler = async (req, res) => {
   try {
     const safeData = signinSchema.safeParse(req.body);
     if (!safeData.success) {
-      return res.json({ error: safeData.error.flatten().fieldErrors });
+      // 400, e NAO 200 com um objeto. Sem status o Express responde 200, o
+      // axios da tela nao lanca, e o catch que mostraria a mensagem nunca
+      // roda — o painel seguia como se o login tivesse dado certo e caia
+      // num erro generico. Mesmo texto de senha errada, de proposito: um
+      // texto diferente revelaria quais e-mails existem.
+      return res.status(400).json({ error: "Dados inválidos" });
     }
 
     const user = await findUserByEmail(safeData.data.email);
@@ -65,12 +70,17 @@ export const signinSuperAdmin: RequestHandler = async (req, res) => {
   try {
     const safeData = signinSchema.safeParse(req.body);
     if (!safeData.success) {
-      return res.json({ error: safeData.error.flatten().fieldErrors });
+      // 400, e NAO 200 com um objeto. Sem status o Express responde 200, o
+      // axios da tela nao lanca, e o catch que mostraria a mensagem nunca
+      // roda — o painel seguia como se o login tivesse dado certo e caia
+      // num erro generico. Mesmo texto de senha errada, de proposito: um
+      // texto diferente revelaria quais e-mails existem.
+      return res.status(400).json({ error: "Dados inválidos" });
     }
 
     const user = await findUserByEmail(safeData.data.email);
     if (!user) {
-      return res.status(401).json({ message: "Credenciais inválidas." });
+      return res.status(401).json({ error: "Dados inválidos" });
     }
 
     const isPasswordValid = await bcrypt.compare(
@@ -78,7 +88,7 @@ export const signinSuperAdmin: RequestHandler = async (req, res) => {
       user.senha
     );
     if (!isPasswordValid) {
-      return res.status(401).json({ message: "Credenciais inválidas." });
+      return res.status(401).json({ error: "Dados inválidos" });
     }
 
     const adminAccess = await prisma.userRole.findFirst({
