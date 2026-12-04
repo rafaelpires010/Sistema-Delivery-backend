@@ -101,6 +101,13 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
 - **Quantidade de uma opção não é guardada no pedido.** A ligação
   `OrderProduct ↔ Complement` é muitos-para-muitos sem quantidade, então "2x
   Cremosinho" não tem como ser representado.
+- **Contraste do botão "Adicionar ao carrinho".** Ele pinta
+  `--primary-foreground` (#fafafa) por cima do `main_color` que o lojista
+  escolheu, então uma cor de marca média-clara cai abaixo de 4.5:1 (medido
+  3.1:1). Vale para toda loja em toda página de produto. O conserto já existe
+  pronto e testado: `corDoTextoSobre()` em `VitrineDeSugestoes.tsx` escolhe
+  texto claro ou escuro pelo contraste. Aplicá-lo muda a aparência de todas
+  as lojas, então é decisão de produto, não de código.
 - **Preços com ponto em vez de vírgula.** Os totais da loja renderizam
   `R$ 30.00` em ~45 pontos de 10 arquivos. Os preços de opção já foram
   padronizados em `R$ 8,00`, então hoje a mesma tela mistura as duas formas.
