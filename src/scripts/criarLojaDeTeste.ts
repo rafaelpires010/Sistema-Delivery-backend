@@ -41,16 +41,29 @@ const SLUG = "vitrine-teste";
 // Imagens externas estaveis; o script nao sobe arquivo para o S3 da loja real.
 const foto = (semente: string) => `https://picsum.photos/seed/${semente}/600/600`;
 
+/**
+ * Os nomes que valem como "este mesmo item" na hora de procurar.
+ *
+ * O upsert manual e por (loja, nome), e as lojas de teste criadas antes de os
+ * acentos serem corrigidos guardam o nome sem acento. Procurando pelos dois,
+ * rodar o script de novo RENOMEIA o produto que ja existe em vez de criar um
+ * segundo ao lado — o que trocaria o id da URL de teste e deixaria duas
+ * vitrines no mesmo produto.
+ */
+const nomesEquivalentes = (nome: string) => [
+  ...new Set([nome, nome.normalize("NFD").replace(/[̀-ͯ]/g, "")]),
+];
+
 async function main() {
   const prisma = new PrismaClient();
 
   try {
     const tenant = await prisma.tenant.upsert({
       where: { slug: SLUG },
-      update: { nome: "Loja de Teste (descartavel)", status: true },
+      update: { nome: "Loja de Teste (descartável)", status: true },
       create: {
         slug: SLUG,
-        nome: "Loja de Teste (descartavel)",
+        nome: "Loja de Teste (descartável)",
         main_color: "#d97706",
         OnClose: false,
         status: true,
@@ -84,7 +97,7 @@ async function main() {
         disponivel: true,
       };
       const existente = await prisma.product.findFirst({
-        where: { id_tenant: tenant.id, nome },
+        where: { id_tenant: tenant.id, nome: { in: nomesEquivalentes(nome) } },
       });
       return existente
         ? prisma.product.update({ where: { id: existente.id }, data: dados })
@@ -94,7 +107,7 @@ async function main() {
     }
 
     const principal = await produto(
-      "Hamburguer de Teste",
+      "Hambúrguer de Teste",
       30,
       foto("hamburguer-teste"),
       false
@@ -107,7 +120,7 @@ async function main() {
     );
     const suco = await produto("Suco natural", 9, null, true);
     const batata = await produto(
-      "Batata frita media",
+      "Batata frita média",
       12,
       foto("batata-teste"),
       true
@@ -121,15 +134,15 @@ async function main() {
       max_escolha: 3,
     };
     const grupoExistente = await prisma.complements.findFirst({
-      where: { id_tenant: tenant.id, nome: "Sugestoes" },
+      where: { id_tenant: tenant.id, nome: { in: nomesEquivalentes("Sugestões") } },
     });
     const grupo = grupoExistente
       ? await prisma.complements.update({
           where: { id: grupoExistente.id },
-          data: dadosGrupo,
+          data: { ...dadosGrupo, nome: "Sugestões" },
         })
       : await prisma.complements.create({
-          data: { ...dadosGrupo, nome: "Sugestoes", id_tenant: tenant.id },
+          data: { ...dadosGrupo, nome: "Sugestões", id_tenant: tenant.id },
         });
 
     // Liga o grupo ao produto principal; `set` e idempotente por natureza.
