@@ -49,26 +49,20 @@ export const signup: RequestHandler = async (req, res) => {
         },
       });
 
-      if (safeData.data.admin) {
-        // Cria o registro de valores de faturamento, ligado diretamente ao usuário
-        await tx.valoresFaturamento.create({
-          data: {
-            valorMensalidade: 99.9,
-            valorImplantacao: 499.9,
-            user: {
-              connect: { id: user.id },
-            },
-          },
-        });
-
-        // Associa a role de admin
-        await tx.userRole.create({
-          data: {
-            userId: user.id,
-            codigo: process.env.SUPER_ADMIN_ROLE as string,
-          },
-        });
-      }
+      // O CADASTRO PUBLICO NAO CONCEDE PAPEL. NENHUM.
+      //
+      // Aqui existia um `if (safeData.data.admin)` que, com um booleano vindo
+      // do corpo de uma rota sem token, criava um UserRole com o
+      // SUPER_ADMIN_ROLE — exatamente o vinculo que o signinSuperAdmin
+      // (authTenant.ts) exige. Quem mandasse {"admin": true} no cadastro de
+      // cliente da vitrine saia super admin da plataforma.
+      //
+      // O mesmo bloco criava um ValoresFaturamento de mensalidade 99,90 e
+      // implantacao 499,90: era um comeco de assinatura self-service para
+      // dono de restaurante, misturado no cadastro do cliente que pede
+      // hamburguer. Esse fluxo NAO foi recriado aqui de proposito — quem
+      // vende a plataforma decide como um lojista assina e quem autoriza.
+      // Ver o item de backlog no relatorio desta branch.
       return user;
     });
 
