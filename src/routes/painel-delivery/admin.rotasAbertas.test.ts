@@ -301,14 +301,38 @@ describe("tabela de rotas do painel", () => {
     }
   });
 
-  it("poe verifyJWT antes do controller em toda rota autenticada", () => {
+  /**
+   * As UNICAS rotas do painel que podem nao ter `verifyJWT`.
+   *
+   * A lista e fechada de proposito. A versao anterior deste teste pulava
+   * (`continue`) a rota em que o `verifyJWT` nao aparecia — que e exatamente
+   * a forma do defeito que eu tinha achado a mao em
+   * GET /:tenantSlug/complements/:complementsId/products, registrada sem
+   * autenticacao nenhuma. Um teste que dispensa a rota sem middleware nao
+   * cobre nada; ele so nao reclama.
+   */
+  const ABERTAS_DE_PROPOSITO = ["POST /signin", "GET /ping"];
+
+  it("poe verifyJWT antes do controller em TODA rota que nao e aberta", () => {
     for (const rota of rotas) {
+      const nome = `${rota.metodo} ${rota.caminho}`;
+      if (ABERTAS_DE_PROPOSITO.includes(nome)) continue;
+
       const posicao = rota.handlers.indexOf(verifyJWT);
-      if (posicao === -1) continue;
+      expect(posicao, `${nome}: sem verifyJWT`).toBeGreaterThanOrEqual(0);
       expect(
         posicao,
-        `${rota.metodo} ${rota.caminho}: verifyJWT depois do controller`
+        `${nome}: verifyJWT depois do controller`
       ).toBeLessThan(rota.handlers.length - 1);
     }
+  });
+
+  it("so estas rotas do painel ficam sem verifyJWT", () => {
+    const semAutenticacao = rotas
+      .filter((r: any) => !r.handlers.includes(verifyJWT))
+      .map((r: any) => `${r.metodo} ${r.caminho}`)
+      .sort();
+
+    expect(semAutenticacao).toEqual([...ABERTAS_DE_PROPOSITO].sort());
   });
 });

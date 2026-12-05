@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import { signupSchema } from "../schema/signup";
+import { ExtendedRequest } from "../types/extended-request";
 
 const prisma = new PrismaClient();
 
@@ -403,6 +404,50 @@ export const findUserById: RequestHandler = async (
       return res.status(400).json({
         error: "Parâmetros inválidos",
         message: "UserId deve ser um número válido",
+      });
+    }
+
+    /**
+     * SO QUEM DIVIDE UMA LOJA COM O ALVO.
+     *
+     * Esta rota nao tem `:tenantSlug`, entao o `exigirMembroDoTenant` nao
+     * alcanca: a amarra tem de ser feita aqui. E ela nao e opcional, porque
+     * o `verifyJWT` aceita QUALQUER token assinado com o DEFAULT_TOKEN — e o
+     * cadastro publico da vitrine (`controllers/auth.ts`, `POST /signup`)
+     * emite exatamente um desses, contra a mesma tabela `User`. Sem esta
+     * checagem, quem se cadastrasse como cliente em qualquer loja percorria
+     * /admin/user/1..N e levava nome, e-mail, telefone e a lista de lojas de
+     * todo mundo da plataforma.
+     *
+     * O cruzamento e por LOJA EM COMUM e nao por loja da URL porque e isso
+     * que a tela faz: o botao de editar nasce numa linha da lista de
+     * `usersTenant`, que ja so traz gente das lojas de quem esta olhando.
+     *
+     * A RESPOSTA NAO MUDA DE FORMATO. Filtrar o array `tenants` para so as
+     * lojas em comum seria tentador e quebraria a tela: `Users.tsx:314`
+     * inicializa `editTenants` a partir dele, e o modal de edicao passaria a
+     * desmarcar as lojas que nao aparecessem.
+     */
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
+      return res.status(401).json({
+        error: "Não autorizado",
+        message: "Token não fornecido",
+      });
+    }
+
+    const lojaEmComum = await prisma.userTenant.findFirst({
+      where: {
+        userId: chamador.id,
+        tenant: { users: { some: { userId: Number(userId) } } },
+      },
+      select: { id: true },
+    });
+
+    if (!lojaEmComum) {
+      return res.status(403).json({
+        error: "Acesso negado",
+        message: "Usuário sem acesso a este cadastro",
       });
     }
 

@@ -557,32 +557,37 @@ router.put(
 
 router.delete("/:tenantSlug/campanhas/:campanhaId", ...daLoja, deleteCampanha);
 
-// Catalogos globais (nao sao dados de loja), mas a rota tem :tenantSlug e a
-// tela que os consome e a de usuarios da loja: fechar junto nao custa nada.
-router.get("/:tenantSlug/roles", ...daLoja, getAllRoles);
-router.get("/:tenantSlug/claims", ...daLoja, getAllClaims);
+/**
+ * AS QUATRO ROTAS EM QUE O `:tenantSlug` NAO E UMA LOJA.
+ *
+ * A tela de usuarios do painel chama estas quatro com o slug literal "all"
+ * (`Users.tsx:192,463,603` e o modal de edicao, via `useApi.getUsers`,
+ * `getRoles`, `getClaims` e `createUser`). O segmento esta na rota por
+ * historico, nao por significado: os quatro controllers IGNORAM o
+ * `:tenantSlug` e se escopam pelo usuario do token —
+ *
+ *   getAllRoles / getAllClaims  catalogos globais do sistema;
+ *   findUsersByLoggedUserTenants  devolve as lojas DO TOKEN;
+ *   createUser  confere o vinculo do chamador com CADA tenantId do corpo.
+ *
+ * Por isso aqui vai so o `verifyJWT`. O `exigirMembroDoTenant` procuraria uma
+ * loja de slug "all", nao acharia, e devolveria 403 — a tela de usuarios
+ * inteira (listar, abrir o modal, criar) parava de funcionar.
+ */
+router.get("/:tenantSlug/roles", verifyJWT, getAllRoles);
+router.get("/:tenantSlug/claims", verifyJWT, getAllClaims);
 
 //USERS
 //
-// As tres rotas sem :tenantSlug abaixo nao tem como usar o
-// exigirMembroDoTenant — nao ha loja na URL para amarrar o chamador. Duas
-// delas se defendem sozinhas (a lista sai do usuario do token; o toggle
-// confere o vinculo de cada tenantId do corpo); /user/:userId NAO se defende
-// e esta anotada na rota.
+// As rotas sem :tenantSlug nao tem como usar o exigirMembroDoTenant — nao ha
+// loja na URL para amarrar o chamador. Elas se defendem no controller: a
+// lista sai do usuario do token, o toggle confere o vinculo de cada tenantId
+// do corpo, e o findUserById exige loja em comum (ver userController).
 router.get("/user/tenants", verifyJWT, findUserTenants);
-// PENDENTE: qualquer usuario logado le qualquer outro por id — nome,
-// e-mail, telefone e a lista de lojas a que ele pertence. O controller nao
-// escopa nada e a rota nao tem :tenantSlug, entao o remedio nao e este
-// middleware: e o controller passar a exigir que o alvo divida alguma loja
-// com quem pergunta. Fica registrado em vez de ser adivinhado aqui.
 router.get("/user/:userId", verifyJWT, findUserById);
 router.get("/:tenantSlug/users", ...daLoja, findUsersWithOrders);
-router.get(
-  "/:tenantSlug/usersTenant",
-  ...daLoja,
-  findUsersByLoggedUserTenants
-);
-router.post("/:tenantSlug/users", ...daLoja, createUser);
+router.get("/:tenantSlug/usersTenant", verifyJWT, findUsersByLoggedUserTenants);
+router.post("/:tenantSlug/users", verifyJWT, createUser);
 router.put("/users/:userId/toggle-status", verifyJWT, toggleUserStatus);
 
 // Rotas Vendas

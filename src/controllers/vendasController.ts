@@ -113,13 +113,31 @@ export const alteraStatusVenda = async (req: Request, res: Response) => {
       });
     }
 
+    /**
+     * A loja sai do SLUG, e nao da venda.
+     *
+     * Repetir `tenantId: venda.tenantId` no `update` nao protegeria de nada:
+     * a venda acabou de ser lida com esse mesmo filtro, entao o predicado e
+     * verdadeiro por construcao. Resolver a loja pelo slug primeiro da um
+     * segundo dado INDEPENDENTE para cruzar — que e o que mantem a tranca
+     * fechada se um dia a rota for remontada sem o middleware.
+     */
+    const tenant = await prisma.tenant.findUnique({
+      where: { slug: tenantSlug },
+      select: { id: true },
+    });
+
+    if (!tenant) {
+      return res.status(404).json({
+        error: "Venda não encontrada",
+      });
+    }
+
     // Verifica se a venda existe e pertence ao tenant
     const venda = await prisma.venda.findFirst({
       where: {
         id: Number(vendaId),
-        tenant: {
-          slug: tenantSlug,
-        },
+        tenantId: tenant.id,
       },
     });
 
@@ -129,12 +147,10 @@ export const alteraStatusVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda. `tenantId` no `where`, e nao so o id: a
-    // trava da escrita nao pode depender de a checagem acima ter sido feita.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         id: Number(vendaId),
-        tenantId: venda.tenantId,
+        tenantId: tenant.id,
       },
       data: {
         status,
@@ -221,12 +237,13 @@ export const confirmaVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda e o operador. `tenantId` no `where`
-    // tambem, e nao so o pedido.
+    // `tenantId` tambem no `where`, e nao so o pedido — e o do vinculo do
+    // CHAMADOR (`userTenant`, resolvido pelo slug la em cima), que e um dado
+    // independente da venda que esta sendo escrita.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         orderId: Number(orderId),
-        tenantId: venda.tenantId,
+        tenantId: userTenant.tenantId,
       },
       data: {
         status: "ACEITO",
@@ -321,12 +338,13 @@ export const cancelarVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda para CANCELADA. `tenantId` no `where`
-    // tambem: cancelar a venda do vizinho mexeria no caixa dele.
+    // `tenantId` tambem no `where`: cancelar a venda do vizinho mexeria no
+    // caixa dele. Vem do vinculo do CHAMADOR, nao da venda — assim o
+    // predicado nao e verdadeiro por construcao.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         id: Number(id),
-        tenantId: venda.tenantId,
+        tenantId: userTenant.tenantId,
       },
       data: {
         status: "CANCELADA",

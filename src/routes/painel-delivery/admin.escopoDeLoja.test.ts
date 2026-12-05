@@ -100,13 +100,34 @@ async function limpar(slug: string) {
 /** Uma loja completa, para poder comparar cada campo antes e depois. */
 async function montar(slug: string, nome: string, cor: string) {
   const loja = await prismaTest.tenant.create({
-    data: { slug, nome, main_color: cor, OnClose: false },
+    // `img` preenchida porque o updateTenantSchema valida `img` como string:
+    // com `null` no banco a validacao recusa o salvamento do layout, e o
+    // teste de caminho feliz abaixo mediria a validacao em vez do escopo.
+    data: {
+      slug,
+      nome,
+      main_color: cor,
+      OnClose: false,
+      img: `https://exemplo/${slug}-logo.png`,
+    },
   });
   await prismaTest.tenantInfo.create({
     data: {
       tenantId: loja.id,
       cnpj: "00000000000191",
       telefone: `tel-${slug}`,
+      /**
+       * `whatsapp` e `instagram` preenchidos NAO por capricho: os dois
+       * schemas de atualizacao declaram esses campos como
+       * `z.string().optional()`, e o controller monta o objeto com
+       * `campo ?? valorAtual`. Com `null` no banco o safeParse recusa e a
+       * loja leva 400 ao salvar a propria aba de informacoes. E defeito
+       * antigo, sem relacao com autenticacao — esta anotado no relatorio.
+       * Aqui os campos vao preenchidos para o teste medir o escopo, e nao
+       * essa validacao.
+       */
+       whatsapp: `zap-${slug}`,
+      instagram: `insta-${slug}`,
       cep: "01001000",
       rua: `Rua ${slug}`,
       numero: "10",
@@ -136,6 +157,9 @@ async function montar(slug: string, nome: string, cor: string) {
       fixedFee: 7,
       fixedDistanceKm: 3,
       additionalKmFee: 2,
+      // Mesmo motivo do whatsapp acima: `tempoMaxEntre` null faz o
+      // updateTenantZoneSchema recusar o salvamento inteiro.
+      tempoMaxEntre: 45,
     },
   });
   const categoria = await prismaTest.category.create({
@@ -514,6 +538,117 @@ describe("lojista da loja A sobre dados da loja B", () => {
 });
 
 /**
+ * O CAMINHO FELIZ, que e a outra forma de errar.
+ *
+ * Os testes acima so sabem dizer que a loja A nao alcanca a loja B. Uma
+ * trava que recusasse TUDO passaria nos dezoito — e o lojista levaria 404 ao
+ * salvar a propria loja, que e o estrago oposto e igualmente caro.
+ *
+ * O risco e concreto: `lojaDaRota` e codigo novo e esta no caminho de
+ * salvamento das cinco telas de configuracao. Se comparasse o campo errado,
+ * nada acima acusaria.
+ */
+describe("a loja salva a propria configuracao", () => {
+  let c: Cenario;
+
+  beforeEach(async () => {
+    c = await cenario();
+  });
+
+  /** A loja A mexendo na loja A: slug e tenantId do mesmo dono. */
+  const comoDona = (params: Record<string, string>, body: any = {}) =>
+    ({
+      params: { tenantSlug: SLUG_A, tenantId: String(c.a.loja.id), ...params },
+      body,
+    }) as any;
+
+  it("salva as proprias informacoes", async () => {
+    const res = mockRes();
+
+    await updateTenantInfos(comoDona({}, { telefone: "11988887777" }), res);
+
+    expect(res.statusCode).toBe(200);
+    const info = await prismaTest.tenantInfo.findUnique({
+      where: { tenantId: c.a.loja.id },
+    });
+    expect(info?.telefone).toBe("11988887777");
+  });
+
+  it("salva a propria zona de entrega", async () => {
+    const res = mockRes();
+
+    await updateTenantZone(comoDona({}, { fixedFee: 12, maxDistanceKm: 8 }), res);
+
+    expect(res.statusCode).toBe(200);
+    const zona = await prismaTest.zone.findUnique({
+      where: { tenantId: c.a.loja.id },
+    });
+    expect(zona?.fixedFee).toBe(12);
+    expect(zona?.maxDistanceKm).toBe(8);
+  });
+
+  it("salva o proprio horario de funcionamento", async () => {
+    const res = mockRes();
+
+    await updateTenantFunc(comoDona({}, { segOpen: "09:30" }), res);
+
+    expect(res.statusCode).toBe(200);
+    const horario = await prismaTest.tenantFuncionamento.findUnique({
+      where: { tenantId: c.a.loja.id },
+    });
+    expect(horario?.segOpen).toBe("09:30");
+  });
+
+  it("salva o proprio endereco", async () => {
+    const res = mockRes();
+
+    await updateTenantEnder(comoDona({}, { rua: "Rua Nova da A" }), res);
+
+    expect(res.statusCode).toBe(200);
+    const info = await prismaTest.tenantInfo.findUnique({
+      where: { tenantId: c.a.loja.id },
+    });
+    expect(info?.rua).toBe("Rua Nova da A");
+  });
+
+  it("salva o proprio layout", async () => {
+    const res = mockRes();
+
+    await updateTenantLayout(
+      comoDona({}, { nome: "Loja A Renovada", main_color: "#123456" }),
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    const loja = await prismaTest.tenant.findUnique({
+      where: { id: c.a.loja.id },
+    });
+    expect(loja?.nome).toBe("Loja A Renovada");
+    expect(loja?.main_color).toBe("#123456");
+  });
+
+  it("edita o proprio produto e liga um grupo proprio nele", async () => {
+    const res = mockRes();
+
+    await updateProduct(
+      comoDona(
+        { productId: String(c.a.produto.id) },
+        { preco: 42, complementsGroupIds: [c.a.grupo.id] }
+      ),
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    const produto = await prismaTest.product.findUnique({
+      where: { id: c.a.produto.id },
+      include: { complements: { select: { id: true } } },
+    });
+    expect(produto?.preco).toBe(42);
+    expect(produto?.complements).toEqual([{ id: c.a.grupo.id }]);
+  });
+});
+
+/**
  * A outra metade: o portao na rota.
  *
  * As consultas acima recusam o id alheio, mas quem decide se o chamador e
@@ -530,6 +665,25 @@ describe("tabela de rotas do painel", () => {
       handlers: camada.route.stack.map((h: any) => h.handle),
     }));
 
+  /**
+   * As quatro rotas em que o `:tenantSlug` NAO e uma loja.
+   *
+   * O painel as chama com o slug literal "all" (`Users.tsx:192,463,603` e o
+   * modal de edicao). Os quatro controllers ignoram o segmento e se escopam
+   * pelo usuario do token. Por um dia elas levaram `exigirMembroDoTenant`,
+   * que procurou uma loja chamada "all", nao achou e devolveu 403: a tela de
+   * usuarios inteira parou. O motivo fica escrito aqui para que a proxima
+   * pessoa nao "conserte" a excecao de volta.
+   */
+  const SLUG_NAO_E_LOJA: Record<string, string> = {
+    "GET /:tenantSlug/roles": "catalogo global; painel chama com 'all'",
+    "GET /:tenantSlug/claims": "catalogo global; painel chama com 'all'",
+    "GET /:tenantSlug/usersTenant":
+      "devolve as lojas DO TOKEN; painel chama com 'all'",
+    "POST /:tenantSlug/users":
+      "confere o vinculo de cada tenantId do corpo; painel chama com 'all'",
+  };
+
   it("exige membro do tenant em toda rota com :tenantSlug", () => {
     const comSlug = rotas.filter((r: any) => r.caminho.includes(":tenantSlug"));
 
@@ -538,10 +692,17 @@ describe("tabela de rotas do painel", () => {
     expect(comSlug.length).toBeGreaterThan(100);
 
     for (const rota of comSlug) {
-      expect(
-        rota.handlers.slice(0, 2),
-        `${rota.metodo} ${rota.caminho}`
-      ).toEqual([verifyJWT, exigirMembroDoTenant]);
+      const nome = `${rota.metodo} ${rota.caminho}`;
+      if (nome in SLUG_NAO_E_LOJA) {
+        // Continuam exigindo token, so nao a loja da URL.
+        expect(rota.handlers[0], nome).toBe(verifyJWT);
+        expect(rota.handlers, nome).not.toContain(exigirMembroDoTenant);
+        continue;
+      }
+      expect(rota.handlers.slice(0, 2), nome).toEqual([
+        verifyJWT,
+        exigirMembroDoTenant,
+      ]);
     }
   });
 
