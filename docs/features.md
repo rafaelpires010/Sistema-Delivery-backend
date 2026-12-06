@@ -72,6 +72,41 @@ que vira margem errada. A nota já tem tudo que o sistema pede.
 Coisas quebradas ou incompletas que já sabemos, para não virarem "feature" por
 engano. Detalhe e diagnóstico ficam onde o trabalho acontece, não aqui.
 
+### CRÍTICO — cadastro público virava super-admin
+
+`POST /signup` é público (`src/routes/auth.ts:11`). O `signupSchema`
+(`src/schema/signup.ts`) aceitava `admin: z.boolean().optional()` **vindo do
+corpo**, e `src/controllers/auth.ts` criava um `UserRole` com
+`codigo: process.env.SUPER_ADMIN_ROLE` quando ele vinha `true` — o mesmo código
+que o login de super-admin confere (`authTenant.ts:98`, `seed.ts:21,59`).
+
+Qualquer pessoa, com um `curl`, virava super-admin da plataforma.
+
+Nenhum front usava o campo: o único chamador de `/signup` é o cadastro de
+cliente da loja (`delivery-hub-multitenant/src/pages/Login.tsx:88`), que manda
+nome, e-mail, senha e telefone. Removido.
+
+**Auditoria a rodar no servidor** — quem tem a role hoje:
+
+```sql
+SELECT u.id, u.nome, u.email, ur.codigo, vf.created_at
+FROM "UserRole" ur
+JOIN "User" u ON u.id = ur."userId"
+LEFT JOIN "ValoresFaturamento" vf ON vf."userId" = u.id
+ORDER BY vf.created_at NULLS FIRST;
+```
+
+Comparar `ur.codigo` com o `SUPER_ADMIN_ROLE` do `.env` do servidor. Esperado:
+só a conta criada pelo `seed`. Qualquer outra linha, ainda mais com
+`created_at` recente, é conta a investigar e remover.
+
+**Fluxo que foi removido junto, e é decisão de produto reconstruir:** o mesmo
+bloco criava um `ValoresFaturamento` (mensalidade 99,90 / implantação 499,90).
+Tem cara de cadastro self-service de **lojista assinando a plataforma** — não de
+cliente se registrando numa loja. Se esse fluxo for para existir, precisa de
+rota própria e autorização própria; auto-atribuir a role mais alta pelo
+formulário público não é o caminho.
+
 ### URGENTE — rotas de administração sem autenticação
 
 Em `src/routes/painel-delivery/admin.ts`, cinco rotas registram o `verifyJWT`

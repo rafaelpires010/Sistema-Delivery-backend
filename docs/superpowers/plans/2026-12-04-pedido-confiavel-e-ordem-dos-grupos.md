@@ -542,9 +542,52 @@ it("soma as quantidades: duas opcoes com quantidade 2 passam de maximo 2", ...)
 
 - [ ] **Step 4: Verificar por mutação** — voltar a contar entradas e confirmar que os dois testes novos falham.
 
-- [ ] **Step 5: O `+` respeita o teto em unidades**
+- [ ] **Step 5: O teto cede lugar em vez de travar**
 
-Em `ProductDetail.tsx`, o botão de somar desabilita quando a soma do grupo chega em `max_escolha`, e quando aquela opção chega em `max_por_opcao`. O teto da tela tem que ser **o mesmo** que o servidor aplica, senão a tela promete o que o servidor recusa.
+Pedido do lojista em 2026-12-05, vendo a tela: hoje o `+` simplesmente trava
+quando o grupo enche, e o cliente não descobre que precisa diminuir outra opção
+antes. O grupo passa a **ceder lugar**.
+
+Criar em `src/lib/vitrineDoProduto.ts`, com teste próprio:
+
+```ts
+export function somarNoGrupo(
+  grupo: ComplementGroup,
+  selecao: { itemId: number; quantity: number }[],
+  itemId: number
+): { itemId: number; quantity: number }[]
+```
+
+A regra, em ordem:
+
+1. Se o item já está em `max_por_opcao`, **devolve a seleção intacta**. Ceder
+   lugar não ajuda: o limite é daquela opção, não do grupo.
+2. Se somar uma unidade ultrapassaria `max_escolha` (soma de unidades), tira
+   **uma** unidade da opção que está na seleção há mais tempo entre as
+   diferentes do `itemId` — a primeira entrada do array, que é a ordem de
+   primeira escolha, porque `handleComplementChange` remove a entrada quando a
+   quantidade chega a zero.
+3. Então soma a unidade no `itemId`.
+
+Nunca tira do próprio `itemId`, e o total do grupo nunca passa de
+`max_escolha`.
+
+Testes (os dois primeiros são o caso do lojista):
+
+```ts
+it("no teto, somar outra opcao tira uma unidade da mais antiga", ...)
+  // max 2: [Cheddar 2] + Cremosinho → [Cheddar 1, Cremosinho 1]
+it("somar de novo continua cedendo ate o outro sair", ...)
+  // → [Cremosinho 2], e Cheddar some da selecao
+it("opcao no max_por_opcao nao soma e nao tira de ninguem", ...)
+it("abaixo do teto soma sem tirar nada", ...)
+it("max_escolha nulo nunca cede lugar", ...)
+it("cede da primeira entrada quando ha tres opcoes marcadas", ...)
+```
+
+`ProductDetail.tsx` passa a chamar `somarNoGrupo` no `+`, e o botão **deixa de
+ficar desabilitado** por causa de `max_escolha` — só por `max_por_opcao`. Vale
+igual para os cartões da vitrine, que usam o mesmo `handleComplementChange`.
 
 - [ ] **Step 6: Parar de repetir ids no payload**
 
@@ -589,6 +632,43 @@ git commit -m "feat: loja manda quantidade e respeita o teto em unidades"
 - [ ] **Step 4: Rodar os testes dos dois repos.**
 
 - [ ] **Step 5: Commit** (um por repo).
+
+---
+
+### Task 12: Painel — o texto que descreve a regra
+
+**Files:**
+- Modify: `purple-delivery-dashboard/src/pages/Complements.tsx`
+
+**Por quê:** o formulário do grupo explica a regra ao lojista, e depois do flip
+ele passa a descrever o comportamento errado. Hoje, sob "Máximo da mesma
+opção", está escrito: *"O máximo acima continua contando opções **diferentes**."*
+Essa frase vira falsa — e foi justamente ela que o lojista leu de um jeito e o
+código de outro, que é como este bug nasceu.
+
+- [ ] **Step 1: Reescrever os três textos**
+
+1. A ajuda de "Máximo de escolhas" (hoje "Até N opções por pedido") passa a
+   falar em **unidades no total**.
+2. A ajuda de "Máximo da mesma opção" perde a frase sobre opções diferentes e
+   passa a dizer que é um sub-limite dentro do total.
+3. A frase-resumo no rodapé do formulário ("Precisa escolher ao menos 2, até 2
+   opções, podendo levar até 2 vezes a mesma") passa a descrever unidades.
+
+O resumo é a frase que o lojista mais lê: ela tem que casar, palavra por
+palavra, com o que o servidor recusa.
+
+- [ ] **Step 2: Conferir no navegador** com um grupo 2/2/2 e um grupo sem
+      limites, que a frase-resumo faz sentido nos dois.
+
+- [ ] **Step 3: Typecheck** — não mais que os 8 erros do baseline.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add src/pages/Complements.tsx
+git commit -m "fix: o formulario do grupo passa a descrever a regra em unidades"
+```
 
 ---
 
