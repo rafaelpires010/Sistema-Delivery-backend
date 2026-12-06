@@ -72,7 +72,14 @@ que vira margem errada. A nota já tem tudo que o sistema pede.
 Coisas quebradas ou incompletas que já sabemos, para não virarem "feature" por
 engano. Detalhe e diagnóstico ficam onde o trabalho acontece, não aqui.
 
+> **Consertado na branch não é consertado no servidor.** Os itens marcados
+> abaixo já têm conserto escrito e testado, mas o backend da Ilma's **ainda não
+> foi atualizado** — em produção eles continuam todos abertos. Enquanto o
+> deploy não acontecer, trate esta lista inteira como aberta.
+
 ### CRÍTICO — cadastro público virava super-admin
+
+**Conserto escrito (`b9a4bbd`), não aplicado no servidor.**
 
 `POST /signup` é público (`src/routes/auth.ts:11`). O `signupSchema`
 (`src/schema/signup.ts`) aceitava `admin: z.boolean().optional()` **vindo do
@@ -109,6 +116,8 @@ formulário público não é o caminho.
 
 ### URGENTE — rotas de administração sem autenticação
 
+**Conserto escrito (`34b2eb2`), não aplicado no servidor.**
+
 Em `src/routes/painel-delivery/admin.ts`, cinco rotas registram o `verifyJWT`
 como **último** argumento, depois do controller. O Express roda os handlers na
 ordem em que aparecem: o controller responde primeiro e o `verifyJWT` nunca
@@ -124,6 +133,10 @@ Conserto: mover `verifyJWT` para antes do controller e acrescentar
 `exigirMembroDoTenant`.
 
 ### CRÍTICO — token do cadastro não tem `id`, e o Prisma some com o filtro
+
+**Conserto escrito (`bfb67e4`), não aplicado no servidor.** O `createJWT`
+citado abaixo já não existe na branch; o texto descreve o que ainda está
+rodando em produção.
 
 `createJWT` (`src/middlewares/jwt.ts:6-8`) assina `{ email }` sem `id`, e é o
 que o cadastro público da loja entrega (`src/controllers/auth.ts:70`). Todo o
@@ -146,6 +159,13 @@ emitir `gerarToken`. Não recusar token sem `id` no `verifyJWT` — isso desloga
 todo cliente com token antigo no navegador.
 
 ### Rotas de super-admin sem autenticação
+
+**Aberto, e é a maior exposição que sobrou.** As quatro rotas de faturamento
+continuam sem token nenhum — inclusive um `PUT /faturamento/:userId`, que
+reescreve os valores de cobrança de qualquer usuário a partir do id na URL.
+Estão presas num teste de allowlist como dívida conhecida, então acrescentar
+uma quinta rota aberta falha o teste, mas essas quatro seguem abertas.
+Próxima tarefa de segurança quando o plano do pedido terminar.
 
 `src/server.ts:81` monta `superAdminRoutes` fora dos onze routers de raiz que o
 invariante de tabela de rotas enumera, então rota aberta nova ali não dispara
@@ -210,6 +230,25 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   republicar o catálogo inteiro numa ordem nova, então é decisão de quem cuida
   da integração — e tem que ser nos quatro níveis de uma vez, senão a
   divergência só muda de lugar.
+- **Três middlewares de papel com o mesmo bug do `decoded.id`, dormentes.**
+  `hasRole.ts:28,79` e `hasClaim.ts:27`. `authorizeRole` e `authorizeClaim`
+  estão importados em `admin.ts:39-40` e presos a **zero rotas**;
+  `authorizeUserRole` não é importado em lugar nenhum. Com o filtro descartado,
+  o `findFirst` devolve um membro qualquer da loja e o middleware passa a
+  conferir o papel **de outra pessoa**. Não é furo hoje porque ninguém os usa —
+  é mina armada para quem for pendurá-los numa rota. A pergunta de fundo é se
+  devem existir: o `exigirMembroDoTenant` já faz o que eles fariam.
+- **`POST /super-admin/create-tenant` sobe imagem antes de autenticar.**
+  `superAdmin.ts:27-31` põe o `upload.single("img")` antes do `verifyJWT`, então
+  o arquivo vai para o S3 antes de o servidor saber quem está chamando. O
+  `admin.ts` já corrigiu esse mesmo padrão; o `superAdmin.ts` ficou para trás.
+  O teste de invariante não pega: ele exige que o `verifyJWT` esteja na rota,
+  não que seja o primeiro.
+- **`rolesClaimsController.ts:12-27,67-82` e `addressController.ts:5,12`.**
+  Resquícios de `jwt.verify` na mão atrás de rotas que já rodam o `verifyJWT`,
+  e um `req.user?.id` sem guarda dentro de um `where` — mesma forma do bug,
+  seguro só pela rota. Limpeza barata, para ir junto da faxina dos três
+  middlewares acima.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
