@@ -61,6 +61,31 @@ async function cenario(ordens: number[]) {
 const reqLoja = (extra: any = {}) =>
   ({ params: { tenantSlug: SLUG, ...extra } }) as any;
 
+/**
+ * Quatro grupos empatados em ordem 0, com os DOIS primeiros atualizados.
+ *
+ * Esta forma exata nao e capricho — e o que torna o teste capaz de falhar.
+ * Um UPDATE reescreve a linha no fim da tabela, entao atualizar G0 e G1 deixa
+ * a ordem fisica em G2, G3, G0, G1 enquanto a ordem de id segue G0..G3. Medido
+ * neste banco: sem o desempate a consulta devolve `12,13,10,11`; com ele,
+ * `10,11,12,13`.
+ *
+ * A versao anterior destes dois testes usava tres grupos e UM update, e o
+ * Postgres devolvia a ordem de id de qualquer jeito — tirar `{ id: "asc" }`
+ * nao quebrava nada, e os testes "do desempate" na verdade nao o fixavam.
+ * Descoberto rodando a mutacao, nao lendo o codigo.
+ */
+async function embaralhaOHeap() {
+  const criado = await cenario([0, 0, 0, 0]);
+  for (const g of criado.grupos.slice(0, 2)) {
+    await prismaTest.complements.update({
+      where: { id: g.id },
+      data: { nome: `${g.nome} editado` },
+    });
+  }
+  return criado;
+}
+
 describe("ordem dos grupos de complementos", () => {
   beforeEach(async () => {
     await cenario([0]);
@@ -85,13 +110,7 @@ describe("ordem dos grupos de complementos", () => {
    * mexeria no cardapio de lojas que nunca arrastaram nada.
    */
   it("grupos empatados em ordem saem por id crescente", async () => {
-    const { grupos } = await cenario([0, 0, 0]);
-    // Um UPDATE muda a posicao fisica da linha no heap: e o que fazia a ordem
-    // sem `orderBy` mudar sozinha.
-    await prismaTest.complements.update({
-      where: { id: grupos[0].id },
-      data: { nome: "G0 editado" },
-    });
+    const { grupos } = await embaralhaOHeap();
 
     const res = mockRes();
     await getAllComplementsGroups(reqLoja(), res);
@@ -119,6 +138,24 @@ describe("ordem dos grupos de complementos", () => {
       grupos[1].id,
       grupos[0].id,
     ]);
+  });
+
+  /**
+   * O desempate importa MAIS aqui do que na lista do painel: hoje toda loja
+   * viva tem os grupos empatados em ordem 0, e a promessa de que ninguem ve
+   * diferenca ate arrastar algo se apoia inteira neste `{ id: "asc" }`. Sem
+   * ele, a pagina do produto da Ilma's passaria a sair na ordem que o Postgres
+   * escolher — exatamente o que a coluna veio evitar.
+   */
+  it("na pagina do produto, grupos empatados saem por id crescente", async () => {
+    const { grupos, produto } = await embaralhaOHeap();
+
+    const res = mockRes();
+    await getProductById(reqLoja({ productId: String(produto.id) }), res);
+    const body = res.body.product ?? res.body;
+    expect(body.complements.map((g: any) => g.id)).toEqual(
+      grupos.map((g) => g.id),
+    );
   });
 
   it("a lista de produtos da vitrine devolve os grupos na ordem do lojista", async () => {

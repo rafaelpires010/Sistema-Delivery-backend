@@ -85,6 +85,20 @@ export async function lerCatalogoLocal(
           // precisa decidir o que fazer com o grupo que ja foi publicado la —
           // remover do catalogo remoto ou so parar de atualizar — e isso e
           // uma chamada a mais na API deles, nao um `where`.
+          //
+          // SEGUNDA DIVERGENCIA, da mesma familia: este arquivo ordena TUDO
+          // por `id` — categoria, produto, grupo e item. O cardapio proprio
+          // ja nao faz isso: `Category.ordem` existe ha tempos, e agora
+          // `Complements.ordem` tambem. Ou seja, a ordem publicada no iFood ja
+          // diverge da ordem da loja, e vai divergir mais no dia em que o
+          // lojista arrastar um grupo.
+          //
+          // Nao foi corrigido junto de proposito. Seguir a ordem da loja aqui
+          // significa republicar o catalogo inteiro no iFood numa ordem nova,
+          // e isso e decisao de quem cuida da integracao — ainda mais com o
+          // worker parado no VPS. Se for para fazer, faca nos quatro niveis
+          // de uma vez, nao so nos grupos, senao a divergencia so muda de
+          // lugar.
           complements: {
             orderBy: { id: "asc" },
             include: {

@@ -201,6 +201,15 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   cliente da vitrine consegue enumerar todos os códigos de papel, inclusive o
   do super-admin. Não é explorável agora que o cadastro não concede papel, mas
   uma conferência de `UserTenant` custaria uma consulta.
+- **A ordem publicada no iFood não é a ordem da loja.**
+  `src/services/ifood/lerCatalogoLocal.ts` ordena tudo por `id` — categoria,
+  produto, grupo e item. O cardápio próprio já não: `Category.ordem` existe há
+  tempos e `Complements.ordem` entrou agora. A divergência portanto é
+  anterior, não veio da ordenação dos grupos; ela só fica mais visível no dia
+  em que o lojista arrastar um grupo. Fazer o iFood seguir a loja significa
+  republicar o catálogo inteiro numa ordem nova, então é decisão de quem cuida
+  da integração — e tem que ser nos quatro níveis de uma vez, senão a
+  divergência só muda de lugar.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
