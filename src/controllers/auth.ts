@@ -6,7 +6,7 @@ import {
   findUserByResetToken,
   updateUser,
 } from "../services/user";
-import { createJWT, gerarToken } from "../middlewares/jwt";
+import { gerarToken } from "../middlewares/jwt";
 import { signinSchema } from "../schema/signin";
 import { ExtendedRequest } from "../types/extended-request";
 import { sendPasswordResetEmail } from "../services/email";
@@ -67,7 +67,14 @@ export const signup: RequestHandler = async (req, res) => {
     });
 
     // Gera o token JWT
-    const token = createJWT(safeData.data.email);
+    //
+    // COM O `id` DENTRO. Aqui era `createJWT(email)`, que assinava so o
+    // e-mail: o `verifyJWT` aceitava esse token (ele resolve o usuario pelo
+    // e-mail), mas os controllers que filtravam por `decoded.id` recebiam
+    // `undefined` — e `where: { userId: undefined }` no Prisma 5 sem
+    // `strictUndefinedChecks` nao filtra nada. "Meus pedidos" do cliente
+    // recem-cadastrado devolvia os pedidos de todo mundo.
+    const token = gerarToken(newUser.email, newUser.id);
 
     return res.status(201).json({
       message: "Cadastro realizado com sucesso!",

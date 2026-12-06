@@ -2,7 +2,6 @@ import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { ExtendedRequest } from "../types/extended-request";
 import { urlPublicaDaImagem } from "../lib/urlImagem";
-import jwt from "jsonwebtoken";
 import { updateTenantSchema, createTenantLayoutSchema } from "../schema/Tenant";
 import {
   updateTenantInfosSchema,
@@ -16,7 +15,6 @@ import {
 import { updateTenantEndecSchema } from "../schema/TenantEndec";
 
 const prisma = new PrismaClient();
-const JWT_SECRET = process.env.DEFAULT_TOKEN || "default_secret";
 
 export const getTenantBySlug = async (req: ExtendedRequest, res: Response) => {
   try {
@@ -135,22 +133,27 @@ export const setTenantOpenClose = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * "MINHAS LOJAS".
+ *
+ * O `userId` vem do usuario que o `verifyJWT` carregou do banco, nao do `id`
+ * do payload: o token do cadastro publico da vitrine nao tem `id`, e o Prisma
+ * 5 sem `strictUndefinedChecks` descarta `where: { userId: undefined }` — a
+ * rota devolvia as lojas de todo mundo para quem acabou de se cadastrar.
+ */
 export const getAllTenantByUser = async (req: Request, res: Response) => {
-  const token = req.headers.authorization?.split(" ")[1]; // Extrai o token do cabeçalho Authorization
+  const chamador = (req as ExtendedRequest).user;
 
-  if (!token) {
+  if (!chamador) {
     return res
       .status(401)
       .json({ error: "Token de autenticação não fornecido." });
   }
 
   try {
-    // Verifica e decodifica o token
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: number };
-
     // Busca todos os tenants associados ao userId do token
     const tenants = await prisma.userTenant.findMany({
-      where: { userId: decoded.id },
+      where: { userId: chamador.id },
       select: {
         tenant: {
           select: {
@@ -203,11 +206,6 @@ export const getAllTenantByUser = async (req: Request, res: Response) => {
     res.status(200).json(tenantData);
   } catch (error) {
     console.error("Erro ao buscar tenants:", error);
-
-    if (error instanceof jwt.JsonWebTokenError) {
-      return res.status(401).json({ error: "Token inválido." });
-    }
-
     res.status(500).json({ error: "Erro ao buscar tenants", details: error });
   } finally {
     await prisma.$disconnect();
@@ -644,16 +642,19 @@ export const updateTenantEnder = async (req: Request, res: Response) => {
 //Painel Admin
 
 export const createTenantLayout = async (req: Request, res: Response) => {
-  const token = req.headers.authorization?.split(" ")[1];
-  if (!token) {
+  // O faturamento buscado e o do CHAMADOR. Com o `id` do payload indefinido,
+  // este `findUnique` recebia `where: { userId: undefined }` e estourava erro
+  // de argumento — nao vazava, mas era o mesmo defeito, e o conserto e o
+  // mesmo: usar o usuario que o `verifyJWT` carregou do banco.
+  const chamador = (req as ExtendedRequest).user;
+  if (!chamador) {
     return res
       .status(401)
       .json({ message: "Token de autenticação não fornecido." });
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: number };
-    const userId = decoded.id;
+    const userId = chamador.id;
 
     // Busca os valores de faturamento padrão do usuário admin
     const adminFaturamento = await prisma.valoresFaturamento.findUnique({
@@ -746,9 +747,6 @@ export const createTenantLayout = async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Erro ao criar layout do Restaurante:", error);
-    if (error instanceof jwt.JsonWebTokenError) {
-      return res.status(401).json({ message: "Token inválido." });
-    }
     // A verificação de slug duplicado foi movida para cima
     res.status(500).json({ message: "Erro interno ao criar o Restaurante." });
   } finally {
@@ -870,18 +868,19 @@ export const toggleTenantStatus = async (req: Request, res: Response) => {
       return res.status(400).json({ message: "ID do Tenant inválido." });
     }
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    // Sem isto o `findFirst` pegava o PRIMEIRO membro qualquer da loja e
+    // dava a autorizacao por boa: bypass puro. O vinculo conferido e o do
+    // usuario que o `verifyJWT` carregou do banco.
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res
         .status(401)
         .json({ message: "Token de autenticação não fornecido." });
     }
 
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: number };
-
     // Verificar se o usuário logado tem acesso ao tenant
     const userTenant = await prisma.userTenant.findFirst({
-      where: { userId: decoded.id, tenantId },
+      where: { userId: chamador.id, tenantId },
     });
 
     if (!userTenant) {
@@ -915,9 +914,6 @@ export const toggleTenantStatus = async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Erro ao alterar status do restaurante:", error);
-    if (error instanceof jwt.JsonWebTokenError) {
-      return res.status(401).json({ message: "Token inválido." });
-    }
     res
       .status(500)
       .json({ message: "Erro interno ao alterar o status do restaurante." });

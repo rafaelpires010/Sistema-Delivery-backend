@@ -3,10 +3,22 @@ import jwt from "jsonwebtoken";
 import { findUserByEmail } from "../services/user";
 import { ExtendedRequest } from "../types/extended-request";
 
-export const createJWT = (email: string) => {
-  return jwt.sign({ email }, process.env.DEFAULT_TOKEN as string);
-};
-
+/**
+ * UM TOKEN SO, E ELE CARREGA O `id`.
+ *
+ * Aqui existia tambem um `createJWT(email)`, que assinava `{ email }` e nada
+ * mais. O unico emissor era o cadastro publico de cliente da vitrine
+ * (`controllers/auth.ts`) — todo o resto do sistema ja usava este
+ * `gerarToken`. O `verifyJWT` abaixo nao olha o `id` do payload (ele resolve
+ * o usuario pelo e-mail), entao o token curto passava normalmente; o estrago
+ * aparecia nos controllers que reparseavam o header e filtravam por
+ * `decoded.id`, que vinha `undefined` — e o Prisma 5 sem
+ * `strictUndefinedChecks` descarta o filtro inteiro em vez de recusar.
+ *
+ * Os controllers foram corrigidos para usar o `req.user` que este middleware
+ * carrega do banco, e o cadastro passou a usar esta funcao. Nao volte a criar
+ * um emissor que assine token sem `id`.
+ */
 export const gerarToken = (email: string, id: number) => {
   return jwt.sign({ email, id }, process.env.DEFAULT_TOKEN as string);
 };

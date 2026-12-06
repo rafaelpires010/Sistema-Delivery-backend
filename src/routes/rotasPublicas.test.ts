@@ -22,6 +22,7 @@ import type { AddressInfo } from "net";
 import { prismaTest } from "../test/db";
 import { verifyJWT } from "../middlewares/jwt";
 import { exigirMembroDoTenant } from "../middlewares/tenantMembership";
+import { createUser } from "../controllers/userController";
 
 import tenantRoutes from "./tenantRouter";
 import productRoutes from "./productRouter";
@@ -35,6 +36,7 @@ import cupomRouter from "./cupomRouter";
 import formaPagamentoRouter from "./formaPagamentoRouter";
 import vendasRouter from "./vendasRouter";
 import agenteDeImpressao from "./agenteDeImpressao";
+import superAdminRoutes from "./painel-adm/superAdmin";
 
 /** Os mesmos routers que `server.ts` monta em "/", na mesma ordem. */
 const ROTEADORES_DA_RAIZ: [string, any][] = [
@@ -80,7 +82,8 @@ const ABERTAS: Record<string, string> = {
   "POST /auth/reset-password": "idem, e o token vai no corpo",
 };
 
-const rotasDaRaiz = ROTEADORES_DA_RAIZ.flatMap(([nome, roteador]) =>
+/** O mesmo levantamento, para qualquer roteador. */
+const rotasDe = (nome: string, roteador: any) =>
   roteador.stack
     .filter((camada: any) => camada.route)
     .map((camada: any) => ({
@@ -88,7 +91,10 @@ const rotasDaRaiz = ROTEADORES_DA_RAIZ.flatMap(([nome, roteador]) =>
       metodo: Object.keys(camada.route.methods)[0].toUpperCase(),
       caminho: camada.route.path as string,
       handlers: camada.route.stack.map((h: any) => h.handle),
-    }))
+    }));
+
+const rotasDaRaiz = ROTEADORES_DA_RAIZ.flatMap(([nome, roteador]) =>
+  rotasDe(nome, roteador)
 );
 
 describe("tabela de rotas da raiz", () => {
@@ -328,5 +334,98 @@ describe("escritas da raiz sem token", () => {
     expect(r.status).toBe(200);
     const corpo = (await r.json()) as any[];
     expect(corpo.map((p) => p.nome)).toContain("Burguer da raiz");
+  });
+});
+
+/**
+ * O MESMO INVARIANTE, PARA `/super-admin`.
+ *
+ * `server.ts:81` monta `superAdminRoutes` em "/super-admin" — FORA dos onze
+ * roteadores da raiz que a tabela acima enumera, e fora de "/admin". Era um
+ * roteador inteiro sem invariante nenhum, e nele havia quatro rotas sem
+ * autenticacao de especie alguma.
+ *
+ * A forma e a mesma de cima: lista FECHADA, rota nova fora dela faz o teste
+ * falhar. A diferenca e o que a lista significa aqui — nao "aberta de
+ * proposito", mas DIVIDA CONHECIDA, escrita para nao passar despercebida.
+ */
+const ABERTAS_SUPER_ADMIN: Record<string, string> = {
+  "POST /signin": "e aqui que o token do super admin nasce",
+
+  // ------------------------------------------------------------------
+  // DIVIDA CONHECIDA: as quatro rotas de faturamento nao exigem token.
+  //
+  // O `:userId` vem da URL e nenhuma delas confere quem pede — a leitura
+  // expoe mensalidade, implantacao e faturamento de qualquer usuario da
+  // plataforma, e `PUT /faturamento/:userId` REESCREVE esses valores para
+  // qualquer um na internet.
+  //
+  // Nao foram fechadas nesta tarefa de proposito: fechar muda o
+  // comportamento do painel super-admin, que e outra tela e outro risco de
+  // regressao. Este teste existe para que a divida fique visivel e para que
+  // ninguem ACRESCENTE uma quinta rota aberta sem reparar.
+  // ------------------------------------------------------------------
+  "GET /faturamento/:userId": "divida conhecida: leitura sem token",
+  "PUT /faturamento/:userId": "divida conhecida: ESCRITA sem token",
+  "GET /faturamento-total/:userId": "divida conhecida: leitura sem token",
+  "GET /faturamento-growth/:userId": "divida conhecida: leitura sem token",
+};
+
+const rotasDoSuperAdmin = rotasDe("superAdmin", superAdminRoutes);
+
+describe("tabela de rotas de /super-admin", () => {
+  it("toda rota fora da lista de abertas exige verifyJWT", () => {
+    for (const rota of rotasDoSuperAdmin) {
+      const nome = `${rota.metodo} ${rota.caminho}`;
+      if (nome in ABERTAS_SUPER_ADMIN) continue;
+
+      const posicao = rota.handlers.indexOf(verifyJWT);
+      expect(
+        posicao,
+        `${rota.roteador}: ${nome} sem verifyJWT e fora da lista de abertas`
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        posicao,
+        `${rota.roteador}: ${nome} com verifyJWT depois do controller`
+      ).toBeLessThan(rota.handlers.length - 1);
+    }
+  });
+
+  /**
+   * A lista de abertas e fechada pelos DOIS lados: a de cima garante que
+   * nenhuma rota nova escape do verifyJWT, esta garante que a lista nao
+   * engorde sem alguem escrever o motivo. Hoje sao cinco: o signin e as
+   * quatro de faturamento, que sao divida.
+   */
+  it("nenhuma rota aberta alem das cinco conhecidas", () => {
+    const abertas = rotasDoSuperAdmin
+      .filter((r: any) => !r.handlers.includes(verifyJWT))
+      .map((r: any) => `${r.metodo} ${r.caminho}`)
+      .sort();
+
+    expect(abertas).toEqual([
+      "GET /faturamento-growth/:userId",
+      "GET /faturamento-total/:userId",
+      "GET /faturamento/:userId",
+      "POST /signin",
+      "PUT /faturamento/:userId",
+    ]);
+  });
+
+  /**
+   * `POST /super-admin/create-user` e o MESMO `createUser` do painel, que
+   * deixou de confiar no `decoded.id` e passou a conferir o vinculo de quem
+   * chama com cada `tenantId` do corpo. Fechar o controller fechou as duas
+   * rotas de uma vez; este teste prende a ligacao, para que ninguem
+   * desamarre uma da outra sem perceber.
+   */
+  it("o create-user do super-admin e o mesmo controller do painel", () => {
+    const rota = rotasDoSuperAdmin.find(
+      (r: any) => `${r.metodo} ${r.caminho}` === "POST /create-user"
+    );
+
+    expect(rota).toBeDefined();
+    expect(rota!.handlers[0]).toBe(verifyJWT);
+    expect(rota!.handlers[rota!.handlers.length - 1]).toBe(createUser);
   });
 });

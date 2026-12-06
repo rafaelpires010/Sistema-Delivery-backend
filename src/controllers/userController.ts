@@ -1,6 +1,5 @@
 import { Request, RequestHandler, Response, NextFunction } from "express";
 import { PrismaClient } from "@prisma/client";
-import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import { signupSchema } from "../schema/signup";
 import { ExtendedRequest } from "../types/extended-request";
@@ -137,19 +136,26 @@ export const findUsersByLoggedUserTenants: RequestHandler = async (
   res: Response
 ) => {
   try {
-    const token = req.headers.authorization?.split(" ")[1];
-
-    if (!token) {
+    /**
+     * QUEM PERGUNTA E O USUARIO QUE O `verifyJWT` CARREGOU DO BANCO.
+     *
+     * Aqui o header era reparseado e o filtro saia de `decoded.id`. O token
+     * do cadastro publico da vitrine nao carrega `id`, e o Prisma 5 sem
+     * `strictUndefinedChecks` DESCARTA `where: { userId: undefined }` em vez
+     * de recusar: a rota devolvia toda a tabela UserTenant da plataforma,
+     * cada loja com a lista de membros (id, nome, e-mail, telefone, cargo).
+     *
+     * O `verifyJWT` da rota ja respondeu 401 se o token faltava ou nao valia;
+     * a conferencia abaixo e so o estreitamento do tipo.
+     */
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ message: "Token não fornecido" });
     }
 
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
-
     // Busca todos os tenants que o usuário tem acesso
     const userTenants = await prisma.userTenant.findMany({
-      where: { userId: decoded.id },
+      where: { userId: chamador.id },
       select: {
         tenant: {
           select: {
@@ -215,20 +221,23 @@ export const createUser: RequestHandler = async (
       });
     }
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    /**
+     * O VINCULO CONFERIDO E O DE QUEM CHAMA, nao o de quem o payload disser.
+     *
+     * Com `userId` descartado por vir `undefined`, este `findFirst` achava
+     * QUALQUER membro da loja e o `hasAccess` ficava verdadeiro: quem se
+     * cadastrou na vitrine criava conta de painel em loja alheia.
+     */
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ message: "Token não fornecido" });
     }
-
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
 
     // Verifica acesso a todos os tenants
     for (const tenant of tenants) {
       const hasAccess = await prisma.userTenant.findFirst({
         where: {
-          userId: decoded.id,
+          userId: chamador.id,
           tenantId: Number(tenant.tenantId),
         },
       });
@@ -295,23 +304,15 @@ export const toggleUserStatus: RequestHandler = async (
       });
     }
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    // Mesmo conserto das rotas acima: o vinculo conferido e o do usuario que
+    // o `verifyJWT` carregou do banco. O `try/catch` em volta do `jwt.verify`
+    // saiu junto — o middleware ja devolve 401 para token invalido ou
+    // expirado, antes de o controller rodar.
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({
         error: "Não autorizado",
         message: "Token não fornecido",
-      });
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-        id: number;
-      };
-    } catch (error) {
-      return res.status(401).json({
-        error: "Token inválido",
-        message: "Sua sessão expirou ou é inválida",
       });
     }
 
@@ -319,7 +320,7 @@ export const toggleUserStatus: RequestHandler = async (
     for (const tenantId of tenantIds) {
       const hasAccess = await prisma.userTenant.findFirst({
         where: {
-          userId: decoded.id,
+          userId: chamador.id,
           tenantId: Number(tenantId),
         },
       });
@@ -540,21 +541,19 @@ export const findUserTenants: RequestHandler = async (
   res: Response
 ) => {
   try {
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    // A lista sai do usuario do token resolvido pelo middleware; sem isto
+    // `userId: undefined` devolvia os vinculos de todo mundo.
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({
         error: "Não autorizado",
         message: "Token não fornecido",
       });
     }
 
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
-
     const userTenants = await prisma.userTenant.findMany({
       where: {
-        userId: decoded.id,
+        userId: chamador.id,
         active: true,
       },
       select: {
@@ -620,19 +619,16 @@ export const getUsersByTenantId: RequestHandler = async (req, res) => {
       });
     }
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    // Idem: o `hasAccess` tem de ser o vinculo de QUEM CHAMA com esta loja.
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ message: "Token não fornecido." });
     }
-
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
 
     // Verificar se o usuário logado tem acesso ao tenant
     const hasAccess = await prisma.userTenant.findFirst({
       where: {
-        userId: decoded.id,
+        userId: chamador.id,
         tenantId: Number(tenantId),
       },
     });
@@ -674,10 +670,10 @@ export const getUsersByTenantId: RequestHandler = async (req, res) => {
 
     return res.json({ success: true, data: formattedUsers });
   } catch (error) {
+    // O ramo `jwt.JsonWebTokenError` saiu daqui junto com o `jwt.verify`
+    // manual: token invalido nao chega mais ao controller, o `verifyJWT`
+    // responde 401 antes.
     console.error("Erro ao buscar usuários pelo tenant:", error);
-    if (error instanceof jwt.JsonWebTokenError) {
-      return res.status(401).json({ message: "Token inválido." });
-    }
     return res
       .status(500)
       .json({ message: "Erro interno ao buscar usuários." });

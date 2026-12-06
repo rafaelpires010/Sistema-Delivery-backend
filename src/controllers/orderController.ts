@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { Prisma, PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
+import { ExtendedRequest } from "../types/extended-request";
 import { randomBytes } from "crypto";
 import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
 import { carregarFichas } from "../services/estoque/carregarFichas";
@@ -217,19 +218,28 @@ export const getAllOrdersByUserAndTenant = async (
   res: Response
 ) => {
   const { tenantSlug } = req.params;
-  const token = req.headers.authorization?.split(" ")[1];
 
-  if (!token) {
+  /**
+   * "MEUS PEDIDOS" — E O PIOR DOS DOZE, porque nao precisava de ataque.
+   *
+   * O filtro saia de `decoded.id`, reparseado do header. O token do cadastro
+   * publico da vitrine nao carrega `id`, e o Prisma 5 sem
+   * `strictUndefinedChecks` DESCARTA `where: { id_user: undefined }`: o
+   * cliente que acabava de se cadastrar na loja abria "meus pedidos" e
+   * recebia os pedidos de todos os outros clientes, com `user` incluido na
+   * resposta — nome, e-mail e telefone.
+   *
+   * Agora o `id` vem do usuario que o `verifyJWT` carregou do banco.
+   */
+  const chamador = (req as ExtendedRequest).user;
+
+  if (!chamador) {
     return res
       .status(401)
       .json({ error: "Token de autenticação não fornecido." });
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
-
     const tenant = await prisma.tenant.findUnique({
       where: { slug: tenantSlug },
     });
@@ -240,7 +250,7 @@ export const getAllOrdersByUserAndTenant = async (
 
     const orders = await prisma.order.findMany({
       where: {
-        id_user: decoded.id,
+        id_user: chamador.id,
         id_tenant: tenant.id,
       },
       include: {
@@ -334,16 +344,38 @@ export const createOrder = async (req: Request, res: Response) => {
       });
     }
 
+    /**
+     * QUEM E O CLIENTE — E O UNICO DOS DOZE PONTOS CUJA ROTA PODE NAO TER
+     * `verifyJWT`.
+     *
+     * Este controller e montado duas vezes: em `POST /admin/:tenantSlug/order`
+     * (painel, atras de `verifyJWT` + `exigirMembroDoTenant`) e em
+     * `POST /:tenantSlug/orders` (routes/orderRouter.ts), o checkout da
+     * vitrine, ABERTO DE PROPOSITO porque o cliente fecha pedido sem conta.
+     * Na rota aberta nao ha middleware e `req.user` nao existe.
+     *
+     * Por isso aqui ha dois caminhos, e nenhum deles usa `decoded.id`:
+     * quando o middleware rodou, vale o usuario que ele ja carregou do banco;
+     * quando nao rodou, o token e resolvido PELO E-MAIL, do mesmo jeito que o
+     * `verifyJWT` resolve. O `id` do payload nunca entra na consulta — com o
+     * token do cadastro antigo ele vem `undefined`, e `findUnique({ where:
+     * { id: undefined } })` estoura erro de argumento: o cliente recem-
+     * cadastrado caia no `catch`, virava convidado e levava 400 por nao ter
+     * mandado `guestInfo`. Nao fechava pedido nenhum.
+     */
     let user: { id: number; nome: string; telefone: string } | null = null;
-    if (token) {
+    const autenticado = (req as ExtendedRequest).user;
+    if (autenticado) {
+      user = autenticado;
+    } else if (token) {
       try {
         const decoded = jwt.verify(
           token,
           process.env.DEFAULT_TOKEN as string
-        ) as { id: number };
-        const userExists = await prisma.user.findUnique({
-          where: { id: decoded.id },
-        });
+        ) as { email?: string };
+        const userExists = decoded.email
+          ? await prisma.user.findUnique({ where: { email: decoded.email } })
+          : null;
         if (userExists) {
           user = userExists;
         }

@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
-import jwt from "jsonwebtoken";
+import { ExtendedRequest } from "../types/extended-request";
 
 const prisma = new PrismaClient();
 
@@ -198,19 +198,26 @@ export const confirmaVenda = async (req: Request, res: Response) => {
   try {
     const { tenantSlug, orderId } = req.params;
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    /**
+     * O OPERADOR E QUEM CHAMA.
+     *
+     * O filtro saia de `decoded.id`, reparseado do header. Com o token do
+     * cadastro publico, que nao carrega `id`, o Prisma 5 sem
+     * `strictUndefinedChecks` descartava `userId` e o `findFirst` devolvia um
+     * membro QUALQUER da loja: a venda era confirmada em nome de outra
+     * pessoa, sem o chamador ter vinculo nenhum com o tenant.
+     *
+     * O `verifyJWT` da rota ja respondeu 401 se o token faltava ou nao valia.
+     */
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ error: "Token não fornecido" });
     }
-
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
 
     // Busca o userTenant do operador
     const userTenant = await prisma.userTenant.findFirst({
       where: {
-        userId: decoded.id,
+        userId: chamador.id,
         tenant: {
           slug: tenantSlug,
         },
@@ -292,19 +299,17 @@ export const cancelarVenda = async (req: Request, res: Response) => {
   try {
     const { tenantSlug, id } = req.params;
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    // Mesmo conserto do `confirmaVenda`: o operador e o usuario que o
+    // `verifyJWT` carregou do banco, nunca o `id` do payload.
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ error: "Token não fornecido" });
     }
-
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
 
     // Busca o userTenant do operador
     const userTenant = await prisma.userTenant.findFirst({
       where: {
-        userId: decoded.id,
+        userId: chamador.id,
         tenant: {
           slug: tenantSlug,
         },
