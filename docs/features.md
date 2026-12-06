@@ -261,6 +261,15 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   categoria recém-criada pula na frente de tudo que o lojista ordenou. Não foi
   consertado junto porque é outra tela e mudaria o cardápio de quem não pediu
   nada.
+- **Dois defeitos de estado na barra de alterações, nas duas telas de ordenar.**
+  (a) O estado de erro sobrevive ao rascunho descartado: depois de um erro de
+  lista desatualizada, ou de um Descartar que veio depois de um salvamento
+  falho, o **próximo arrasto** reabre a barra já vermelha dizendo "Não foi
+  possível salvar", antes de o lojista ter tentado salvar. (b) Ao salvar com
+  sucesso, a lista volta para a ordem antiga e só depois corrige, porque o
+  `onSuccess` descarta a resposta do PUT — que já traz a lista ordenada — e só
+  invalida a query. Em conexão lenta parece que o salvamento falhou.
+  Consertado em `Complements.tsx`; `Categories.tsx` tem os dois iguais.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
