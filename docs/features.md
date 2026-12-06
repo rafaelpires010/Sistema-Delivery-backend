@@ -249,6 +249,18 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   e um `req.user?.id` sem guarda dentro de um `where` — mesma forma do bug,
   seguro só pela rota. Limpeza barata, para ir junto da faxina dos três
   middlewares acima.
+- **Setas de reordenar abaixo do alvo de toque, nas duas telas.**
+  `Categories.tsx` e `Complements.tsx` usam setas de 28px; o mínimo
+  recomendado para toque é 44px. Mantidas iguais de propósito — subir só uma
+  trocaria um problema de acessibilidade por uma incoerência visível. Se for
+  para subir, as duas juntas. O anel de foco de teclado
+  (`focus-visible:ring`) existe só na de grupos; a de categorias deveria ter
+  também.
+- **Categoria nova também nasce no topo do cardápio.** Mesmo defeito que foi
+  consertado nos grupos: `ordem` nasce 0 e a reordenação grava 1..n, então
+  categoria recém-criada pula na frente de tudo que o lojista ordenou. Não foi
+  consertado junto porque é outra tela e mudaria o cardápio de quem não pediu
+  nada.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
