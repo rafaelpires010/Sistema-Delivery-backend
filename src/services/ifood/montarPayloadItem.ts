@@ -156,6 +156,15 @@ export function montarPayloadItem(
     // Uma opcao so e selecionavel quando o Complement E o Product estao ativos.
     const selecionaveis = g.items.filter((o) => o.ativo && o.produto.ativo);
 
+    // ATENCAO (2026-12-04): do nosso lado `min_escolha`/`max_escolha` passaram a
+    // contar UNIDADES somadas (ver services/pedido/validarEscolhas.ts), e o
+    // mapeamento abaixo os envia direto como `min`/`max` do iFood. A
+    // documentacao publica consultada nao diz se o `min`/`max` do iFood conta
+    // selecoes (opcoes distintas) ou unidades; so descreve "quantidade minima/
+    // maxima de opcoes dentro do grupo". INCERTO, nao confirmado. Se contar
+    // selecoes, um grupo nosso "max 2, ate 2 da mesma" e mais permissivo la do
+    // que aqui (ou, ao contrario, o iFood barra 2x a mesma). Mapeamento
+    // mantido como estava; confirmar na loja de teste antes de depender disso.
     relacoes.push({
       id: grupoId,
       min: g.min_escolha ?? 0,

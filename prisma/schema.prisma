@@ -294,14 +294,19 @@ model Complements {
   /// pareceria equivalente, mas renomear o grupo depois deixaria o texto do
   /// cliente congelado no nome antigo, sem ninguem notar.
   titulo             String?
-  /// Quantas OPCOES DIFERENTES o cliente escolhe neste grupo.
+  /// Quantas UNIDADES, somadas, o cliente leva neste grupo (minimo e maximo).
+  /// Decisao do lojista em 2026-12-04: "max 2 com ate 2 da mesma" e dois itens
+  /// no total, e os dois podem ser iguais. A leitura antiga, "opcoes
+  /// DIFERENTES", era a que o painel contradizia, e foi assim que um grupo
+  /// "escolha 2" deixou passar 4. `null` em min = 0; `null` em max = sem teto.
+  /// Validado no servidor por `services/pedido/validarEscolhas.ts`.
   min_escolha        Int?
   max_escolha        Int?
   /// Quantas vezes a MESMA opcao pode ser levada: 2 Coca-Colas iguais.
   ///
-  /// E diferente de `max_escolha`, que conta opcoes distintas. Um grupo
-  /// "escolha ate 3 refrigerantes" com repeticao permite 3x Coca; sem
-  /// repeticao, exige tres sabores diferentes.
+  /// E um sub-limite de `max_escolha`, que conta unidades no total. Um grupo
+  /// "escolha ate 3 refrigerantes" com max_por_opcao 3 permite 3x Coca; com
+  /// max_por_opcao 1, exige tres sabores diferentes.
   ///
   /// `null` ou 1 = sem repeticao. O item (`Complement.max_escolha`) pode
   /// sobrescrever caso um dia haja tela para isso; hoje o grupo e quem manda.
