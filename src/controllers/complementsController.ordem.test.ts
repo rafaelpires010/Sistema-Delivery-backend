@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { prismaTest } from "../test/db";
-import { getAllComplementsGroups, reordenarGrupos } from "./complementsController";
+import {
+  createComplementsGroup,
+  getAllComplementsGroups,
+  reordenarGrupos,
+} from "./complementsController";
 import adminRouter from "../routes/painel-delivery/admin";
 import { verifyJWT } from "../middlewares/jwt";
 import { exigirMembroDoTenant } from "../middlewares/tenantMembership";
@@ -346,5 +350,57 @@ describe("PUT /groups/reordenar", () => {
     const j = caminhos.indexOf("/:tenantSlug/groups/:groupId");
     expect(i).toBeGreaterThanOrEqual(0);
     expect(j).toBeGreaterThan(i);
+  });
+});
+
+describe("POST /groups: grupo novo nasce no fim", () => {
+  const criar = async (nome: string) => {
+    const res = mockRes();
+    await createComplementsGroup(
+      { params: { tenantSlug: SLUG }, body: { nome } } as any,
+      res,
+    );
+    return res;
+  };
+
+  it("com grupos em 1, 2, 3 o novo recebe ordem 4", async () => {
+    await cenario([1, 2, 3]);
+    const res = await criar("Bacon extra");
+    expect(res.statusCode).toBe(201);
+    expect(res.body.ordem).toBe(4);
+  });
+
+  it("sem nenhum grupo o primeiro recebe ordem 1", async () => {
+    await cenario([]);
+    const res = await criar("Ponto da carne");
+    expect(res.statusCode).toBe(201);
+    expect(res.body.ordem).toBe(1);
+  });
+
+  it("o grupo novo aparece por ultimo na listagem", async () => {
+    const { grupos } = await cenario([1, 2, 3]);
+    const res = await criar("Bacon extra");
+
+    const lista = mockRes();
+    await getAllComplementsGroups(reqLoja(), lista);
+    expect(lista.body.map((g: any) => g.id)).toEqual([
+      ...grupos.map((g) => g.id),
+      res.body.id,
+    ]);
+  });
+
+  it("a ordem considera so os grupos da propria loja", async () => {
+    await cenario([1, 2]);
+    const outra = await prismaTest.tenant.upsert({
+      where: { slug: "test-ordem-grupos-b" },
+      update: {},
+      create: { slug: "test-ordem-grupos-b", nome: "B", main_color: "#000", OnClose: false },
+    });
+    await prismaTest.complements.deleteMany({ where: { id_tenant: outra.id } });
+    await prismaTest.complements.create({
+      data: { id_tenant: outra.id, nome: "alheio", ordem: 50 },
+    });
+    const res = await criar("novo");
+    expect(res.body.ordem).toBe(3);
   });
 });

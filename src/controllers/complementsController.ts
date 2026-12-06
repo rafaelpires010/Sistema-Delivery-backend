@@ -59,9 +59,26 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Tenant não encontrado." });
     }
 
+    // Grupo novo entra no FIM da ordem do lojista: maior `ordem` da loja + 1
+    // (1 se nao ha grupos; o reordenar grava 1..n). Sem isso o default 0 faria
+    // o grupo novo pular para o topo, acima de tudo que o lojista posicionou.
+    //
+    // Corrida CONHECIDA E ACEITA: dois grupos criados no mesmo instante podem
+    // calcular a mesma `ordem`. Tudo bem: o empate cai no desempate por `id`
+    // que toda listagem ja aplica, os dois ficam no fim em ordem de criacao e
+    // o proximo arrastar resolve. NAO "conserte" com transacao/lock: nao compra
+    // nada (a leitura do max nao trava insercoes concorrentes sem isolamento
+    // serializavel) e so adiciona custo e retentativas.
+    const { _max } = await prisma.complements.aggregate({
+      where: { id_tenant: tenant.id },
+      _max: { ordem: true },
+    });
+    const proximaOrdem = (_max.ordem ?? 0) + 1;
+
     const newComplementsGroup = await prisma.complements.create({
       data: {
         nome,
+        ordem: proximaOrdem,
         // Vazio vira `null`: null significa "use o nome", e string vazia
         // deixaria o cliente lendo um titulo em branco.
         titulo: textoOuNulo(titulo),
