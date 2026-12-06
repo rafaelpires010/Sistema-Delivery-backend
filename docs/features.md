@@ -123,6 +123,48 @@ chega a executar. Na prática são rotas abertas na internet:
 Conserto: mover `verifyJWT` para antes do controller e acrescentar
 `exigirMembroDoTenant`.
 
+### CRÍTICO — token do cadastro não tem `id`, e o Prisma some com o filtro
+
+`createJWT` (`src/middlewares/jwt.ts:6-8`) assina `{ email }` sem `id`, e é o
+que o cadastro público da loja entrega (`src/controllers/auth.ts:70`). Todo o
+resto do sistema usa `gerarToken(email, id)`.
+
+Doze pontos em cinco controllers reparseiam o header em vez de usar o
+`req.user` que o `verifyJWT` já carregou do banco, e filtram por `decoded.id`.
+Com o token do cadastro isso é `undefined`, e como o projeto usa Prisma 5.17
+sem `strictUndefinedChecks`, **o filtro é descartado inteiro**.
+
+O pior não precisa de ataque: um cliente recém-cadastrado na Ilma's abre "meus
+pedidos" (`orderController.ts:243`) e recebe **os pedidos de todos os clientes
+da loja**. Com intenção, `GET /admin/all/usersTenant`
+(`userController.ts:152`) devolve a lista de usuários de todas as lojas da
+plataforma, e `POST /admin/all/users` (`:231`) cria conta de painel em loja
+alheia.
+
+Conserto: `decoded.id` → `req.user.id` nos doze pontos, e o cadastro passa a
+emitir `gerarToken`. Não recusar token sem `id` no `verifyJWT` — isso deslogaria
+todo cliente com token antigo no navegador.
+
+### Rotas de super-admin sem autenticação
+
+`src/server.ts:81` monta `superAdminRoutes` fora dos onze routers de raiz que o
+invariante de tabela de rotas enumera, então rota aberta nova ali não dispara
+nada. `src/routes/painel-adm/superAdmin.ts:45-48` tem quatro rotas sem
+autenticação nenhuma, incluindo `PUT /faturamento/:userId`. As de `:34-44` têm
+`verifyJWT` mas nenhuma conferência de papel — qualquer token válido serve.
+
+### `POST /:tenantSlug/vendas` grava dinheiro sem token
+
+`createVenda` (`vendasController.ts:7-98`) aceita `orderId`, um `valor`
+arbitrário e um `operadorId` arbitrário, e conecta o operador sem conferir que
+ele é da loja. Dá para injetar venda falsa no caixa e nos relatórios de uma
+loja viva, atribuída a um operador real, queimando número de venda.
+
+Fica aberta por ora porque não se sabe quem chama, mas a allowlist do teste de
+rotas agora **afirma** que ela é aberta — fechar depois significa editar um
+teste que se lê como invariante. Caminho: exigir o `guestToken` do pedido,
+derivar o `valor` do pedido e ignorar o `operadorId` do corpo.
+
 ### Rotas autenticadas sem vínculo com a loja
 
 Cerca de 25 rotas de escrita sob `/admin/:tenantSlug` têm só `verifyJWT`, que
@@ -147,6 +189,18 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   `R$ 30.00` em ~45 pontos de 10 arquivos. Os preços de opção já foram
   padronizados em `R$ 8,00`, então hoje a mesma tela mistura as duas formas.
   Conserto é um formatador único; o tamanho é o que fez adiar.
+- **Loja com coluna nula não consegue salvar as Informações.**
+  `updateTenantInfos` (`tenantController.ts:342-354`) faz
+  `whatsapp ?? tenantInfo.whatsapp`; se a coluna no banco é `null`, o valor
+  chega `null` no `z.string().optional()` e o save devolve 400. Os testes de
+  caminho feliz passam porque a fixture preenche `img`, `whatsapp`,
+  `instagram` e `tempoMaxEntre` — ou seja, eles provam que uma loja
+  **totalmente preenchida** salva, não que uma loja real salva.
+- **Catálogo de roles e claims aberto a qualquer JWT válido.**
+  `admin.ts:577,578` passaram de membro-da-loja para qualquer token, então um
+  cliente da vitrine consegue enumerar todos os códigos de papel, inclusive o
+  do super-admin. Não é explorável agora que o cadastro não concede papel, mas
+  uma conferência de `UserTenant` custaria uma consulta.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
