@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { prismaTest } from "../test/db";
-import { getAllComplementsGroups } from "./complementsController";
+import { getAllComplementsGroups, reordenarGrupos } from "./complementsController";
+import adminRouter from "../routes/painel-delivery/admin";
+import { verifyJWT } from "../middlewares/jwt";
+import { exigirMembroDoTenant } from "../middlewares/tenantMembership";
 import { getProductById, getProductsByTenantActive } from "./productController";
 
 function mockRes() {
@@ -169,5 +172,179 @@ describe("ordem dos grupos de complementos", () => {
       grupos[1].id,
       grupos[0].id,
     ]);
+  });
+});
+
+
+describe("PUT /groups/reordenar", () => {
+  const SLUG_B = "test-ordem-grupos-b";
+
+  const chamar = async (ids: unknown) => {
+    const res = mockRes();
+    await reordenarGrupos({ params: { tenantSlug: SLUG }, body: { ids } } as any, res);
+    return res;
+  };
+  const ordensNoBanco = async () => {
+    const t = await prismaTest.tenant.findUniqueOrThrow({ where: { slug: SLUG } });
+    const gs = await prismaTest.complements.findMany({
+      where: { id_tenant: t.id },
+      orderBy: { id: "asc" },
+    });
+    return gs.map((g) => g.ordem);
+  };
+
+  it("grava a ordem na sequencia recebida", async () => {
+    const { grupos } = await cenario([0, 0, 0]);
+    const [a, b, c] = grupos.map((g) => g.id);
+
+    const res = await chamar([c, a, b]);
+    expect(res.statusCode).toBe(200);
+    expect(res.body.map((g: any) => g.id)).toEqual([c, a, b]);
+    expect(res.body.map((g: any) => g.ordem)).toEqual([1, 2, 3]);
+
+    // e a listagem passa a refletir a nova ordem
+    const lista = mockRes();
+    await getAllComplementsGroups(reqLoja(), lista);
+    expect(lista.body.map((g: any) => g.id)).toEqual([c, a, b]);
+  });
+
+  it("recusa lista vazia ou nao-array", async () => {
+    await cenario([0, 0]);
+    expect((await chamar([])).statusCode).toBe(400);
+    expect((await chamar(undefined)).statusCode).toBe(400);
+    expect((await chamar("1,2")).statusCode).toBe(400);
+    expect((await chamar(["a", "b"])).statusCode).toBe(400);
+    expect(await ordensNoBanco()).toEqual([0, 0]);
+  });
+
+  it("recusa ids repetidos", async () => {
+    const { grupos } = await cenario([0, 0]);
+    const a = grupos[0].id;
+    const res = await chamar([a, a]);
+    expect(res.statusCode).toBe(400);
+    expect(await ordensNoBanco()).toEqual([0, 0]);
+  });
+
+  it("recusa id de grupo de OUTRA loja", async () => {
+    const { grupos } = await cenario([0, 0]);
+    const outra = await prismaTest.tenant.upsert({
+      where: { slug: SLUG_B },
+      update: {},
+      create: { slug: SLUG_B, nome: "B", main_color: "#000", OnClose: false },
+    });
+    await prismaTest.complements.deleteMany({ where: { id_tenant: outra.id } });
+    const alheio = await prismaTest.complements.create({
+      data: { id_tenant: outra.id, nome: "alheio", ordem: 7 },
+    });
+
+    // mesmo tamanho da lista da loja, para que so a posse separe 400 de 200
+    const res = await chamar([grupos[0].id, alheio.id]);
+    expect(res.statusCode).toBe(400);
+    expect(await ordensNoBanco()).toEqual([0, 0]);
+    const intacto = await prismaTest.complements.findUniqueOrThrow({
+      where: { id: alheio.id },
+    });
+    expect(intacto.ordem).toBe(7);
+  });
+
+  it("recusa lista que nao cobre todos os grupos", async () => {
+    const { grupos } = await cenario([5, 6, 7]);
+    const res = await chamar([grupos[2].id, grupos[0].id]);
+    expect(res.statusCode).toBe(409);
+    expect(await ordensNoBanco()).toEqual([5, 6, 7]);
+  });
+
+  it("nao grava nada se a transacao falhar no meio", async () => {
+    const { grupos } = await cenario([9, 8, 7]);
+    // O terceiro update (ordem 3) explode; os dois primeiros ja rodaram.
+    await prismaTest.complements.update({
+      where: { id: grupos[0].id },
+      data: { nome: "FALHA" },
+    });
+    await prismaTest.$executeRawUnsafe(
+      `CREATE OR REPLACE FUNCTION test_falha_reordem() RETURNS trigger AS $$
+       BEGIN RAISE EXCEPTION 'falha de teste'; END; $$ LANGUAGE plpgsql`,
+    );
+    await prismaTest.$executeRawUnsafe(
+      `CREATE TRIGGER test_falha_reordem BEFORE UPDATE ON "Complements"
+       FOR EACH ROW WHEN (NEW.nome = 'FALHA' AND NEW.ordem = 3)
+       EXECUTE FUNCTION test_falha_reordem()`,
+    );
+    try {
+      const res = await chamar([grupos[1].id, grupos[2].id, grupos[0].id]);
+      expect(res.statusCode).toBe(500);
+      expect(await ordensNoBanco()).toEqual([9, 8, 7]);
+    } finally {
+      await prismaTest.$executeRawUnsafe(
+        `DROP TRIGGER IF EXISTS test_falha_reordem ON "Complements"`,
+      );
+      await prismaTest.$executeRawUnsafe(
+        `DROP FUNCTION IF EXISTS test_falha_reordem()`,
+      );
+    }
+  });
+
+  /**
+   * Le a tabela de rotas REAL. O verifyJWT e conferido por posicao (ele
+   * precisa de token) e pulado; o resto da cadeia executa de verdade.
+   */
+  const rotasPut = () =>
+    (adminRouter as any).stack
+      .filter((c: any) => c.route && c.route.methods.put)
+      .map((c: any) => ({
+        caminho: c.route.path as string,
+        handlers: c.route.stack.map((h: any) => h.handle),
+      }));
+
+  it("lojista de outra loja nao reordena os grupos daqui", async () => {
+    const { grupos } = await cenario([4, 5]);
+    const rota = rotasPut().find(
+      (r: any) => r.caminho === "/:tenantSlug/groups/reordenar",
+    );
+    expect(rota, "rota nao registrada").toBeDefined();
+    expect(rota.handlers[0]).toBe(verifyJWT);
+    expect(rota.handlers[1]).toBe(exigirMembroDoTenant);
+
+    const outra = await prismaTest.tenant.upsert({
+      where: { slug: SLUG_B },
+      update: {},
+      create: { slug: SLUG_B, nome: "B", main_color: "#000", OnClose: false },
+    });
+    const email = "ordem-grupos-forasteiro@test.com";
+    const forasteiro = await prismaTest.user.upsert({
+      where: { email },
+      update: {},
+      create: { nome: "F", telefone: "0", email, senha: "x" },
+    });
+    await prismaTest.userTenant.upsert({
+      where: { userId_tenantId: { userId: forasteiro.id, tenantId: outra.id } },
+      update: {},
+      create: { userId: forasteiro.id, tenantId: outra.id },
+    });
+
+    const req: any = {
+      params: { tenantSlug: SLUG },
+      body: { ids: [grupos[1].id, grupos[0].id] },
+      user: forasteiro,
+    };
+    const res = mockRes();
+    for (const h of rota.handlers.slice(1)) {
+      let seguiu = false;
+      await h(req, res, () => {
+        seguiu = true;
+      });
+      if (!seguiu) break;
+    }
+
+    expect(res.statusCode).toBe(403);
+    expect(await ordensNoBanco()).toEqual([4, 5]);
+  });
+
+  it("a rota esta registrada antes de /groups/:groupId", () => {
+    const caminhos = rotasPut().map((r: any) => r.caminho);
+    const i = caminhos.indexOf("/:tenantSlug/groups/reordenar");
+    const j = caminhos.indexOf("/:tenantSlug/groups/:groupId");
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(j).toBeGreaterThan(i);
   });
 });

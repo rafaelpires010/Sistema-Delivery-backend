@@ -96,6 +96,7 @@ import {
   deleteComplementsGroup,
   toggleComplementsGroupStatus,
   definirProdutosDoGrupo,
+  reordenarGrupos,
 } from "../../controllers/complementsController";
 import {
   linkComplementToGroup,
@@ -441,6 +442,14 @@ router.get(
   verifyJWT,
   exigirMembroDoTenant,
   getAllComplementsGroups
+);
+// Antes de "/groups/:groupId": com a rota dinamica primeiro, "reordenar" seria
+// lido como id de grupo.
+router.put(
+  "/:tenantSlug/groups/reordenar",
+  verifyJWT,
+  exigirMembroDoTenant,
+  reordenarGrupos
 );
 router.get(
   "/:tenantSlug/groups/:groupId",

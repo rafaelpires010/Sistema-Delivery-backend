@@ -445,3 +445,82 @@ export const definirProdutosDoGrupo = async (req: Request, res: Response) => {
     });
   }
 };
+
+/**
+ * Reordena os grupos de complementos do tenant.
+ *
+ * Recebe a lista de ids NA ORDEM desejada e grava a posicao de cada um. A
+ * lista inteira, e nao "mova o grupo X para a posicao 3": com duas pessoas
+ * mexendo, posicoes relativas se embaralham, enquanto uma lista completa
+ * descreve o resultado sem ambiguidade.
+ *
+ * A ordem importa para o cliente: "ponto da carne" vem antes de "bacon
+ * extra" porque a ordem e a conversa.
+ *
+ * Tudo numa transacao: metade das posicoes gravadas deixaria a pagina do
+ * produto numa ordem que ninguem escolheu.
+ */
+export const reordenarGrupos = async (req: Request, res: Response) => {
+  const { tenantSlug } = req.params;
+  const { ids } = req.body as { ids?: unknown };
+
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ error: "Envie a lista de ids na ordem desejada." });
+  }
+
+  const numeros = ids.map((i) => Number(i));
+  if (numeros.some((n) => !Number.isInteger(n))) {
+    return res.status(400).json({ error: "A lista deve conter apenas ids." });
+  }
+  if (new Set(numeros).size !== numeros.length) {
+    return res.status(400).json({ error: "A lista tem ids repetidos." });
+  }
+
+  try {
+    const tenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
+    if (!tenant) return res.status(404).json({ error: "Tenant not found" });
+
+    const doTenant = await prisma.complements.findMany({
+      where: { id_tenant: tenant.id },
+      select: { id: true },
+    });
+    const conhecidos = new Set(doTenant.map((g) => g.id));
+
+    /**
+     * A lista precisa cobrir TODOS os grupos da loja. Recebendo um
+     * subconjunto, os de fora ficariam com a ordem antiga e poderiam colidir
+     * com as novas posicoes — a pagina do produto sairia numa ordem que
+     * ninguem pediu.
+     */
+    if (numeros.some((n) => !conhecidos.has(n))) {
+      return res
+        .status(400)
+        .json({ error: "A lista tem grupo inexistente ou de outra loja." });
+    }
+    if (numeros.length !== doTenant.length) {
+      return res.status(409).json({
+        error:
+          "A lista nao cobre todos os grupos da loja. Recarregue a tela: algum foi criado ou removido enquanto voce reordenava.",
+      });
+    }
+
+    await prisma.$transaction(
+      numeros.map((id, indice) =>
+        prisma.complements.update({
+          // `id_tenant` tambem na escrita, e nao so na conferencia acima.
+          where: { id, id_tenant: tenant.id },
+          data: { ordem: indice + 1 },
+        })
+      )
+    );
+
+    const grupos = await prisma.complements.findMany({
+      where: { id_tenant: tenant.id },
+      orderBy: [{ ordem: "asc" }, { id: "asc" }],
+    });
+    return res.json(grupos);
+  } catch (error) {
+    console.error("Erro ao reordenar grupos:", error);
+    return res.status(500).json({ error: "Erro ao reordenar grupos." });
+  }
+};

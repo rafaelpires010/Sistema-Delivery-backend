@@ -193,8 +193,8 @@ describe("rotas de /groups exigem membro do tenant", () => {
       handlers: camada.route.stack.map((h: any) => h.handle.name),
     }));
 
-  it("cobre as sete rotas de grupo", () => {
-    expect(rotasDeGrupo).toHaveLength(7);
+  it("cobre as oito rotas de grupo", () => {
+    expect(rotasDeGrupo).toHaveLength(8);
   });
 
   it("tem exigirMembroDoTenant logo depois do verifyJWT", () => {
