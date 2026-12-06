@@ -110,6 +110,9 @@ export const getAllComplementsGroups = async (req: Request, res: Response) => {
       where: {
         id_tenant: tenant.id,
       },
+      // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+      // voltariam a depender do plano do Postgres.
+      orderBy: [{ ordem: "asc" }, { id: "asc" }],
       include: {
         items: {
           include: {

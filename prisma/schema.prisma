@@ -310,9 +310,19 @@ model Complements {
   /// vez de lista compacta. Preco, estoque, comanda e regras de escolha
   /// continuam identicos aos de qualquer grupo.
   destaque           Boolean   @default(false)
+  /// Posicao do grupo na pagina do produto, decidida pelo lojista.
+  ///
+  /// Sem a coluna a ordem era a que o Postgres devolvia — na pratica a de
+  /// criacao — e o lojista nao tinha como pedir "o ponto da carne antes do
+  /// bacon extra". O default ZERO deixa todo grupo existente empatado, e o
+  /// desempate por `id` na leitura reproduz EXATAMENTE a ordem de hoje: loja
+  /// nenhuma muda ate alguem arrastar algo.
+  ordem              Int       @default(0)
   ifoodOptionGroupId String?
   products           Product[]
   items              Complement[]
+
+  @@index([id_tenant, ordem])
 }
 
 model Complement {

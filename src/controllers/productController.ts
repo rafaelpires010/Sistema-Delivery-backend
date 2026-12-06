@@ -51,6 +51,9 @@ export const getProductsByTenant: RequestHandler = async (
           include: {
             category: true, // Inclui a categoria associada ao produto
             complements: {
+              // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+              // voltariam a depender do plano do Postgres.
+              orderBy: [{ ordem: "asc" }, { id: "asc" }],
               include: {
                 items: true, // Inclui os ITENS dentro de cada grupo
               },
@@ -106,6 +109,9 @@ export const getProductsByTenantActive: RequestHandler = async (
       include: {
         category: true,
         complements: {
+          // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+          // voltariam a depender do plano do Postgres.
+          orderBy: [{ ordem: "asc" }, { id: "asc" }],
           // Grupo desligado nao e oferecido. O painel sempre teve o
           // interruptor, mas sem este `where` desligar nao tirava nada do
           // cardapio — o cliente seguia vendo o grupo inteiro.
@@ -178,6 +184,9 @@ export const getProductById: RequestHandler = async (
       include: {
         category: true,
         complements: {
+          // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+          // voltariam a depender do plano do Postgres.
+          orderBy: [{ ordem: "asc" }, { id: "asc" }],
           where: { ativo: true },
           include: {
             items: {
@@ -411,6 +420,9 @@ export const createProduct: RequestHandler = async (
         },
         include: {
           complements: {
+            // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+            // voltariam a depender do plano do Postgres.
+            orderBy: [{ ordem: "asc" }, { id: "asc" }],
             include: {
               items: {
                 include: {
@@ -666,6 +678,9 @@ export const updateProduct: RequestHandler = async (
       },
       include: {
         complements: {
+          // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+          // voltariam a depender do plano do Postgres.
+          orderBy: [{ ordem: "asc" }, { id: "asc" }],
           include: {
             items: {
               include: {
