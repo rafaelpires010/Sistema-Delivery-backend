@@ -25,7 +25,8 @@
  *                           teto e o que o servidor sempre fez, entao nao
  *                           regride nada. Mesma decisao de montarPayloadItem,
  *                           que nao deixa max 0 chegar ao iFood.
- *  - `max_por_opcao` nulo = 1, sem repeticao (igual ao schema).
+ *  - `max_por_opcao` nulo, <= 1 ou nao inteiro = 1, sem repeticao (igual ao
+ *                           schema). NAO e "sem teto": ver comentario no uso.
  *
  * Entradas ruins viram violacao, nunca excecao: opcao fora de qualquer grupo,
  * opcao inativa, quantidade zero, negativa ou nao inteira. Entradas repetidas
@@ -114,13 +115,26 @@ export function validarEscolhas(
       g.max_escolha !== null && Number.isInteger(g.max_escolha) && g.max_escolha > 0
         ? g.max_escolha
         : null; // null = sem teto
-    const porOpcaoMax = g.max_por_opcao ?? 1;
+    // Aqui "nao configurado" e 1 (sem repeticao), NAO "sem teto" como em
+    // max_escolha: os dois resolvem diferente porque o null de cada coluna
+    // significa outra coisa. Nao unificar: um valor corrompido nao pode virar
+    // uma permissao que o lojista nunca deu. `repeticao()` do controller ja
+    // barra <= 1 nas duas rotas de escrita; isto cobre linhas legadas e e
+    // defesa em profundidade, nao um caminho de escrita vivo.
+    const porOpcaoMax =
+      g.max_por_opcao !== null &&
+      Number.isInteger(g.max_por_opcao) &&
+      g.max_por_opcao > 1
+        ? g.max_por_opcao
+        : 1;
 
     let total = 0;
     for (const item of g.items) {
       const qtd = porOpcao.get(item.id) ?? 0;
-      // Guarda defensiva, nao otimizacao: com max_por_opcao negativo, 0 > limite
-      // acusaria uma opcao que o cliente nem escolheu.
+      // Guarda defensiva: hoje o limite por opcao nunca e < 1, entao 0 > limite
+      // e sempre falso e a linha nao e observavel por teste. Fica para que, se
+      // alguem afrouxar a normalizacao acima, uma opcao nao tocada nao seja
+      // acusada.
       if (qtd === 0) continue;
       if (grupoDaOpcao.get(item.id) !== g) continue;
       total += qtd;

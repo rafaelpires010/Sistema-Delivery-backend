@@ -121,11 +121,15 @@ describe("validarEscolhas", () => {
       expect(v).toHaveLength(1);
       expect(v[0].mensagem).toContain("no máximo 2 unidades da opção 10");
     });
-    it("max_por_opcao negativo so acusa a opcao escolhida, nunca as que o cliente nem tocou", () => {
-      const v = validarEscolhas([grupo({ max_por_opcao: -1 })], [um(10)]);
-      expect(v).toHaveLength(1);
-      expect(v[0].mensagem).toContain("opção 10");
-      expect(validarEscolhas([grupo({ max_por_opcao: -1 })], [])).toEqual([]);
+    it("max_por_opcao 0, negativo ou nao inteiro cai no padrao 1 (sem repeticao), nunca em ilimitado", () => {
+      for (const valor of [0, -1, 1.5]) {
+        const g = () => grupo({ max_por_opcao: valor });
+        expect(validarEscolhas([g()], [um(10)])).toEqual([]);
+        expect(validarEscolhas([g()], [])).toEqual([]);
+        const v = validarEscolhas([g()], [um(10, 2)]);
+        expect(v).toHaveLength(1);
+        expect(v[0].mensagem).toContain("não permite repetir a opção 10");
+      }
     });
     it("o limite por opcao vale por opcao, nao pelo grupo", () => {
       expect(validarEscolhas([grupo({ max_por_opcao: 2 })], [um(10, 2), um(11, 2)])).toEqual([]);
