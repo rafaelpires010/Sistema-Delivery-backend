@@ -270,6 +270,17 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   `onSuccess` descarta a resposta do PUT — que já traz a lista ordenada — e só
   invalida a query. Em conexão lenta parece que o salvamento falhou.
   Consertado em `Complements.tsx`; `Categories.tsx` tem os dois iguais.
+- **Apagar uma opção no painel apaga ela dos pedidos antigos.** A ligação
+  pedido↔opção cascateia: excluir um complemento remove a linha dos pedidos
+  que já aconteceram, junto com o preço que foi cobrado. Isso **já é o
+  comportamento de hoje** — a nova tabela com quantidade e preço manteve o
+  mesmo cascade de propósito, para não mudar nada de lado. Mas contradiz a
+  ideia de pedido como documento: um pedido fechado deveria continuar dizendo
+  o que foi vendido e por quanto, mesmo que o item saia do cardápio depois.
+  **É decisão do lojista**, não técnica: a alternativa é guardar o nome da
+  opção junto e deixar a linha sobreviver à exclusão — o que custa uma coluna
+  e muda o que a tela de complementos permite apagar. Enquanto não for
+  decidido, fica como está.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
