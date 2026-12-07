@@ -100,6 +100,35 @@ describe("validarEscolhas", () => {
     });
   });
 
+  describe("min_escolha invalido ou impossivel vira 0", () => {
+    it("min nulo, negativo ou nao inteiro = nada obrigatorio", () => {
+      for (const valor of [null, -1, 1.5]) {
+        expect(validarEscolhas([grupo({ min_escolha: valor })], [])).toEqual([]);
+      }
+    });
+    it("min maior que um max configurado e impossivel de cumprir: vira 0", () => {
+      const g = () => grupo({ min_escolha: 3, max_escolha: 2 });
+      expect(validarEscolhas([g()], [])).toEqual([]);
+      expect(validarEscolhas([g()], [um(10)])).toEqual([]);
+      expect(validarEscolhas([g()], [um(10), um(11)])).toEqual([]);
+    });
+    it("min maior que o max continua respeitando o max", () => {
+      expect(
+        validarEscolhas([grupo({ min_escolha: 3, max_escolha: 2 })], [um(10), um(11), um(12)])
+      ).toHaveLength(1);
+    });
+    it("min com max nao configurado (nulo ou 0) nao conflita: o minimo vale", () => {
+      for (const max of [null, 0]) {
+        const v = validarEscolhas([grupo({ min_escolha: 3, max_escolha: max })], [um(10)]);
+        expect(v).toHaveLength(1);
+        expect(v[0].mensagem).toContain("no mínimo 3 unidades");
+      }
+    });
+    it("min igual ao max e cumprivel: vale", () => {
+      expect(validarEscolhas([grupo({ min_escolha: 2, max_escolha: 2 })], [])).toHaveLength(1);
+    });
+  });
+
   describe("max_por_opcao", () => {
     it("max_por_opcao nulo trata como sem repeticao", () => {
       const v = validarEscolhas([grupo({ max_por_opcao: null })], [um(10, 2)]);
@@ -147,15 +176,15 @@ describe("validarEscolhas", () => {
       const b = grupo({ id: 2, nome: "B", max_escolha: 1, items: [{ id: 2, ativo: true }] });
       expect(validarEscolhas([a, b], [um(1), um(2)])).toEqual([]);
     });
-    it("opcao listada em dois grupos conta so no primeiro", () => {
+    it("opcao listada em dois grupos conta so no primeiro (teto real nos dois, para o teste poder falhar)", () => {
       const a = grupo({ id: 1, nome: "A", max_escolha: 1, items: [{ id: 10, ativo: true }] });
       const b = grupo({
         id: 2,
         nome: "B",
-        max_escolha: 0,
+        max_escolha: 1,
         items: [{ id: 10, ativo: true }, { id: 20, ativo: true }],
       });
-      expect(validarEscolhas([a, b], [um(10)])).toEqual([]);
+      expect(validarEscolhas([a, b], [um(10), um(20)])).toEqual([]);
     });
     it("opcao inativa vira violacao", () => {
       const g = grupo({ items: [{ id: 10, ativo: false }, { id: 11, ativo: true }] });

@@ -13,7 +13,7 @@
  * o sub-limite de unidades de UMA mesma opcao.
  *
  * O QUE `null` SIGNIFICA (as colunas sao anulaveis):
- *  - `min_escolha` nulo   = 0, nada e obrigatorio.
+ *  - `min_escolha` nulo, negativo ou nao inteiro = 0, nada e obrigatorio.
  *  - `max_escolha` nulo, <= 0 ou nao inteiro = sem teto ("nao configurado").
  *                           Um 0 nunca e regra que o lojista definiu: nao ha
  *                           tela para "o grupo existe mas ninguem leva nada",
@@ -31,10 +31,19 @@
  * Entradas ruins viram violacao, nunca excecao: opcao fora de qualquer grupo,
  * opcao inativa, quantidade zero, negativa ou nao inteira. Entradas repetidas
  * do mesmo id sao somadas, para que partir 3 unidades em duas linhas nao
- * escape do limite por opcao. Escolhas invalidas nao entram nas somas e, no grupo
- * delas, o minimo nao e cobrado: o pedido ja e recusado pela violacao da opcao,
- * e "exige no minimo 1; voce escolheu 0" contradiria o que o cliente fez. Uma opcao pertence a um
- * unico grupo; se aparecesse em dois, vale o primeiro.
+ * escape do limite por opcao. Escolhas invalidas nao entram nas somas e, no
+ * grupo delas, o minimo nao e cobrado: o pedido ja e recusado pela violacao da
+ * opcao, e "exige no minimo 1; voce escolheu 0" contradiria o que o cliente
+ * fez. Uma opcao pertence a um unico grupo; se aparecesse em dois, vale o
+ * primeiro.
+ *
+ * PRINCIPIO: um valor corrompido ou impossivel nunca pode recusar um pedido
+ * legitimo, e nunca pode conceder uma permissao que o lojista nao configurou.
+ * Por isso cada coluna cai num lugar proprio: maximo invalido = sem teto,
+ * limite por opcao invalido = 1, minimo invalido = 0. Tambem vira 0 um minimo
+ * maior que um maximo configurado (min 3 / max 2): nao ha pedido que o cumpra,
+ * e ninguem o definiu de proposito. Com max nao configurado nao ha conflito e
+ * o minimo vale.
  *
  * Funcao pura: sem Prisma, sem `req`.
  */
@@ -110,11 +119,16 @@ export function validarEscolhas(
 
   for (const g of grupos) {
     const nome = rotulo(g);
-    const min = g.min_escolha ?? 0;
     const max =
       g.max_escolha !== null && Number.isInteger(g.max_escolha) && g.max_escolha > 0
         ? g.max_escolha
         : null; // null = sem teto
+    const minBruto =
+      g.min_escolha !== null && Number.isInteger(g.min_escolha) && g.min_escolha > 0
+        ? g.min_escolha
+        : 0;
+    // Minimo acima do maximo configurado nao tem como ser cumprido.
+    const min = max !== null && minBruto > max ? 0 : minBruto;
     // Aqui "nao configurado" e 1 (sem repeticao), NAO "sem teto" como em
     // max_escolha: os dois resolvem diferente porque o null de cada coluna
     // significa outra coisa. Nao unificar: um valor corrompido nao pode virar
