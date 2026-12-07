@@ -1,0 +1,80 @@
+# Varredura dos grupos antes de ligar a validação no servidor
+
+Para rodar **no banco de produção**, antes de a validação de complementos
+entrar no ar. Hoje o servidor não valida nada: as regras `min_escolha`,
+`max_escolha` e `max_por_opcao` só existem na tela. Quando ele passar a
+validar, **dado mal cadastrado vira venda recusada**.
+
+Estas consultas só leem. Nenhuma altera nada.
+
+## 1. Grupos que derrubariam o produto inteiro
+
+`max_escolha` zero ou negativo. Um negativo recusa **todo** pedido do produto,
+mesmo um que não encoste no grupo. Zero recusa qualquer pedido que use o grupo.
+
+```sql
+SELECT c.id, c.nome, c.titulo, c.min_escolha, c.max_escolha, c.max_por_opcao,
+       t.slug AS loja
+FROM "Complements" c
+JOIN "Tenant" t ON t.id = c.id_tenant
+WHERE c.max_escolha <= 0
+ORDER BY t.slug, c.nome;
+```
+
+**Esperado: nenhuma linha.** Qualquer linha aqui é cadastro a corrigir antes
+do deploy. O conserto no código trata `<= 0` como "sem teto", então nada
+quebra, mas o grupo também não limita nada — o que provavelmente não é o que
+o lojista quis.
+
+## 2. Grupos que podem recusar o que o lojista nunca proibiu
+
+O campo de máximo deixado **em branco** no cadastro grava **1**, não "sem
+limite". Somado a `max_por_opcao` nulo (que significa "não repete"), um grupo
+de adicionais cadastrado em branco vira "exatamente um adicional, sem repetir".
+
+```sql
+SELECT c.id, c.nome, c.titulo, c.min_escolha, c.max_escolha, c.max_por_opcao,
+       COUNT(ci.id) AS qtd_opcoes, t.slug AS loja
+FROM "Complements" c
+JOIN "Tenant" t ON t.id = c.id_tenant
+LEFT JOIN "Complement" ci ON ci."complementsId" = c.id
+WHERE c.ativo = true
+  AND c.max_escolha = 1
+  AND c.max_por_opcao IS NULL
+GROUP BY c.id, t.slug
+HAVING COUNT(ci.id) > 1
+ORDER BY t.slug, c.nome;
+```
+
+**Como ler:** grupo com várias opções, máximo 1 e sem repetição. Alguns são
+legítimos ("escolha o ponto da carne"). Os que forem **adicionais opcionais**
+precisam do máximo corrigido antes de a validação entrar, senão o cliente
+deixa de conseguir pedir dois adicionais.
+
+Isto o sistema não decide sozinho — só o lojista sabe quais são quais.
+
+## 3. Grupos impossíveis de satisfazer
+
+Mínimo maior que o máximo, ou mínimo maior que o número de opções.
+
+```sql
+SELECT c.id, c.nome, c.min_escolha, c.max_escolha,
+       COUNT(ci.id) AS qtd_opcoes, t.slug AS loja
+FROM "Complements" c
+JOIN "Tenant" t ON t.id = c.id_tenant
+LEFT JOIN "Complement" ci ON ci."complementsId" = c.id
+WHERE c.ativo = true
+GROUP BY c.id, t.slug
+HAVING (c.max_escolha IS NOT NULL AND c.min_escolha > c.max_escolha)
+    OR (c.min_escolha > COUNT(ci.id))
+ORDER BY t.slug, c.nome;
+```
+
+**Esperado: nenhuma linha.** Uma linha aqui é um produto que ninguém consegue
+pedir depois que a validação entrar.
+
+## Por que isto não dá para medir daqui
+
+O banco de produção fica no VPS. As três consultas precisam rodar lá, e a
+leitura da consulta 2 depende de conhecer o cardápio — qual grupo é "escolha
+uma opção" e qual é "adicionais à vontade".
