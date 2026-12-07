@@ -82,8 +82,21 @@ describe("validarEscolhas", () => {
     it("min_escolha nulo = nada obrigatorio", () => {
       expect(validarEscolhas([grupo({ min_escolha: null, max_escolha: 2 })], [])).toEqual([]);
     });
-    it("max_escolha 0 explicito vale zero, nao sem teto", () => {
-      expect(validarEscolhas([grupo({ max_escolha: 0 })], [um(10)])).toHaveLength(1);
+    it("max_escolha 0 e 'nao configurado' (sem teto): nenhuma tela grava 0 de proposito e ele recusaria todo pedido sem explicacao", () => {
+      expect(validarEscolhas([grupo({ max_escolha: 0 })], [um(10)])).toEqual([]);
+      expect(
+        validarEscolhas([grupo({ max_escolha: 0, max_por_opcao: 5 })], [um(10, 3), um(11)])
+      ).toEqual([]);
+    });
+    it("max_escolha negativo e 'nao configurado': nao recusa nem o pedido que ignora o grupo", () => {
+      expect(validarEscolhas([grupo({ max_escolha: -1 })], [])).toEqual([]);
+      expect(validarEscolhas([grupo({ max_escolha: -1 })], [um(10), um(11)])).toEqual([]);
+    });
+    it("max_escolha nao inteiro e 'nao configurado'", () => {
+      expect(validarEscolhas([grupo({ max_escolha: 1.5 })], [um(10), um(11)])).toEqual([]);
+    });
+    it("max_escolha 1 continua valendo como teto de verdade", () => {
+      expect(validarEscolhas([grupo({ max_escolha: 1 })], [um(10), um(11)])).toHaveLength(1);
     });
   });
 
@@ -91,12 +104,12 @@ describe("validarEscolhas", () => {
     it("max_por_opcao nulo trata como sem repeticao", () => {
       const v = validarEscolhas([grupo({ max_por_opcao: null })], [um(10, 2)]);
       expect(v).toHaveLength(1);
-      expect(v[0].mensagem).toContain("não permite repetir");
+      expect(v[0].mensagem).toContain("não permite repetir a opção 10");
     });
     it("max_por_opcao 1 recusa duas unidades da mesma opcao", () => {
       const v = validarEscolhas([grupo({ max_por_opcao: 1 })], [um(10, 2)]);
       expect(v).toHaveLength(1);
-      expect(v[0].mensagem).toContain("não permite repetir");
+      expect(v[0].mensagem).toContain("não permite repetir a opção 10");
     });
     it("opcoes diferentes nao contam como repeticao com max_por_opcao 1", () => {
       expect(validarEscolhas([grupo({ max_por_opcao: 1 })], [um(10), um(11)])).toEqual([]);
@@ -106,7 +119,13 @@ describe("validarEscolhas", () => {
       expect(validarEscolhas([g()], [um(10, 2)])).toEqual([]);
       const v = validarEscolhas([g()], [um(10, 3)]);
       expect(v).toHaveLength(1);
-      expect(v[0].mensagem).toContain("no máximo 2 unidades da mesma opção");
+      expect(v[0].mensagem).toContain("no máximo 2 unidades da opção 10");
+    });
+    it("max_por_opcao negativo so acusa a opcao escolhida, nunca as que o cliente nem tocou", () => {
+      const v = validarEscolhas([grupo({ max_por_opcao: -1 })], [um(10)]);
+      expect(v).toHaveLength(1);
+      expect(v[0].mensagem).toContain("opção 10");
+      expect(validarEscolhas([grupo({ max_por_opcao: -1 })], [])).toEqual([]);
     });
     it("o limite por opcao vale por opcao, nao pelo grupo", () => {
       expect(validarEscolhas([grupo({ max_por_opcao: 2 })], [um(10, 2), um(11, 2)])).toEqual([]);
@@ -149,6 +168,32 @@ describe("validarEscolhas", () => {
       expect(v).toHaveLength(1);
       expect(v[0].mensagem).toContain("não está disponível");
     });
+    it("opcao inativa unica de grupo com minimo: so a violacao da opcao, sem 'voce escolheu 0'", () => {
+      const g = grupo({ min_escolha: 1, items: [{ id: 10, ativo: false }] });
+      const v = validarEscolhas([g], [um(10)]);
+      expect(v).toHaveLength(1);
+      expect(v[0].mensagem).toContain("não está disponível");
+    });
+    it("quantidade invalida em grupo com minimo: so a violacao da opcao", () => {
+      const g = grupo({ min_escolha: 1 });
+      const v = validarEscolhas([g], [um(10, 0)]);
+      expect(v).toHaveLength(1);
+      expect(v[0].mensagem).toContain("Quantidade inválida");
+    });
+    it("recusa em um grupo nao esconde o minimo de outro grupo", () => {
+      const a = grupo({ id: 1, nome: "A", min_escolha: 1, items: [{ id: 1, ativo: false }] });
+      const b = grupo({ id: 2, nome: "B", min_escolha: 1, items: [{ id: 2, ativo: true }] });
+      const v = validarEscolhas([a, b], [um(1)]);
+      expect(v.map((x) => x.grupo)).toEqual(["A", "B"]);
+      expect(v[1].mensagem).toContain("no mínimo");
+    });
+    it("duas opcoes acima de max_por_opcao dao mensagens diferentes, cada uma nomeando a opcao", () => {
+      const v = validarEscolhas([grupo({ max_por_opcao: 1 })], [um(10, 2), um(11, 2)]);
+      expect(v).toHaveLength(2);
+      expect(v[0].mensagem).not.toBe(v[1].mensagem);
+      expect(v[0].mensagem).toContain("10");
+      expect(v[1].mensagem).toContain("11");
+    });
     it("quantidade zero vira violacao", () => {
       const v = validarEscolhas([grupo()], [um(10, 0)]);
       expect(v).toHaveLength(1);
@@ -167,7 +212,7 @@ describe("validarEscolhas", () => {
     it("entradas duplicadas do mesmo id sao somadas contra max_por_opcao", () => {
       const v = validarEscolhas([grupo({ max_por_opcao: 2 })], [um(10, 2), um(10, 1)]);
       expect(v).toHaveLength(1);
-      expect(v[0].mensagem).toContain("da mesma opção");
+      expect(v[0].mensagem).toContain("da opção 10");
     });
     it("entradas duplicadas do mesmo id sao somadas contra max_escolha", () => {
       const v = validarEscolhas(

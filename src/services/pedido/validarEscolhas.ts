@@ -14,15 +14,25 @@
  *
  * O QUE `null` SIGNIFICA (as colunas sao anulaveis):
  *  - `min_escolha` nulo   = 0, nada e obrigatorio.
- *  - `max_escolha` nulo   = sem teto (escolha livre; mesma leitura do mapeamento
- *                           iFood). Um 0 explicito NAO e nulo: vale 0 unidades.
+ *  - `max_escolha` nulo, <= 0 ou nao inteiro = sem teto ("nao configurado").
+ *                           Um 0 nunca e regra que o lojista definiu: nao ha
+ *                           tela para "o grupo existe mas ninguem leva nada",
+ *                           e as duas rotas de escrita (create e update) deixam
+ *                           gravar 0 ou negativo. Lido literalmente, recusaria
+ *                           todo pedido do produto (negativo: ate os que nem
+ *                           tocam o grupo) por um inteiro que nenhuma tela
+ *                           mostra e que nao da para desfazer pelo app. Sem
+ *                           teto e o que o servidor sempre fez, entao nao
+ *                           regride nada. Mesma decisao de montarPayloadItem,
+ *                           que nao deixa max 0 chegar ao iFood.
  *  - `max_por_opcao` nulo = 1, sem repeticao (igual ao schema).
  *
  * Entradas ruins viram violacao, nunca excecao: opcao fora de qualquer grupo,
  * opcao inativa, quantidade zero, negativa ou nao inteira. Entradas repetidas
  * do mesmo id sao somadas, para que partir 3 unidades em duas linhas nao
- * escape do limite por opcao. Escolhas invalidas nao entram nas somas, para
- * nao gerar uma segunda violacao pelo mesmo erro. Uma opcao pertence a um
+ * escape do limite por opcao. Escolhas invalidas nao entram nas somas e, no grupo
+ * delas, o minimo nao e cobrado: o pedido ja e recusado pela violacao da opcao,
+ * e "exige no minimo 1; voce escolheu 0" contradiria o que o cliente fez. Uma opcao pertence a um
  * unico grupo; se aparecesse em dois, vale o primeiro.
  *
  * Funcao pura: sem Prisma, sem `req`.
@@ -67,6 +77,7 @@ export function validarEscolhas(
   // Soma por id (duplicatas) e descarta o que e invalido, avisando uma vez.
   const porOpcao = new Map<number, number>();
   const jaAvisadas = new Set<string>();
+  const grupoRecusado = new Set<GrupoParaValidar>();
   const avisar = (grupo: string, mensagem: string) => {
     const chave = `${grupo}|${mensagem}`;
     if (jaAvisadas.has(chave)) return;
@@ -81,6 +92,7 @@ export function validarEscolhas(
       continue;
     }
     if (!Number.isInteger(e.quantidade) || e.quantidade <= 0) {
+      grupoRecusado.add(grupo);
       avisar(
         rotulo(grupo),
         `Quantidade inválida para a opção ${e.id}: informe um número inteiro maior que zero.`
@@ -88,6 +100,7 @@ export function validarEscolhas(
       continue;
     }
     if (!ativa.get(e.id)) {
+      grupoRecusado.add(grupo);
       avisar(rotulo(grupo), `A opção ${e.id} não está disponível.`);
       continue;
     }
@@ -97,27 +110,31 @@ export function validarEscolhas(
   for (const g of grupos) {
     const nome = rotulo(g);
     const min = g.min_escolha ?? 0;
-    const max = g.max_escolha; // null = sem teto
+    const max =
+      g.max_escolha !== null && Number.isInteger(g.max_escolha) && g.max_escolha > 0
+        ? g.max_escolha
+        : null; // null = sem teto
     const porOpcaoMax = g.max_por_opcao ?? 1;
 
     let total = 0;
     for (const item of g.items) {
       const qtd = porOpcao.get(item.id) ?? 0;
+      // Guarda defensiva, nao otimizacao: com max_por_opcao negativo, 0 > limite
+      // acusaria uma opcao que o cliente nem escolheu.
       if (qtd === 0) continue;
       if (grupoDaOpcao.get(item.id) !== g) continue;
       total += qtd;
       if (qtd > porOpcaoMax) {
-        violacoes.push({
-          grupo: nome,
-          mensagem:
-            porOpcaoMax === 1
-              ? `"${nome}" não permite repetir a mesma opção.`
-              : `"${nome}" permite no máximo ${unidades(porOpcaoMax)} da mesma opção.`,
-        });
+        avisar(
+          nome,
+          porOpcaoMax === 1
+            ? `"${nome}" não permite repetir a opção ${item.id}.`
+            : `"${nome}" permite no máximo ${unidades(porOpcaoMax)} da opção ${item.id}.`
+        );
       }
     }
 
-    if (total < min) {
+    if (total < min && !grupoRecusado.has(g)) {
       violacoes.push({
         grupo: nome,
         mensagem: `"${nome}" exige no mínimo ${unidades(min)}; você escolheu ${total}.`,
