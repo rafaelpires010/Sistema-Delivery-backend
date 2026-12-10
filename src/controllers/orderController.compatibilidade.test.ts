@@ -14,7 +14,12 @@ describe("compatibilidade da loja antiga com o formato novo", () => {
     expect(agruparEscolhas(antigo)).toEqual(agruparEscolhas(novo));
   });
 
-  it("opcao com id ilegivel devolve 400 e nao cria pedido", async () => {
+  it.each([
+    [[{ id: "abc" }]],
+    [[{ complementId: 7 }]],
+    ["123"],
+    ["12,15"],
+  ])("selectedComplements %j: 400 com details, nenhum pedido criado", async (selecionados) => {
     const tenant = await prismaTest.tenant.upsert({
       where: { slug: "test-compat" }, update: {},
       create: { slug: "test-compat", nome: "T", main_color: "#000", OnClose: false },
@@ -41,7 +46,7 @@ describe("compatibilidade da loja antiga com o formato novo", () => {
           paymentMethodId: forma.id, changeFor: 0, cupom: null, shippingValue: 0,
           tempo_estimado: 30, is_retirada: true,
           guestInfo: { nome: "A", email: "a@a.com", telefone: "1" },
-          cart: [{ product: { id: prod.id, selectedComplements: [{ id: "abc" }] }, qt: 1 }],
+          cart: [{ product: { id: prod.id, selectedComplements: selecionados }, qt: 1 }],
         },
         headers: {},
         app: { get: () => null },
@@ -51,6 +56,8 @@ describe("compatibilidade da loja antiga com o formato novo", () => {
 
     expect(res.statusCode).toBe(400);
     expect(res.body.error).toBe("Um ou mais complementos selecionados são inválidos.");
+    // So o 400 de entrada traz este campo; o 400 de baixo (contagem) nao.
+    expect(res.body.details).toEqual({ complementosInvalidos: 1 });
     expect(await prismaTest.order.count({ where: { id_tenant: tenant.id } })).toBe(antes);
   });
 });

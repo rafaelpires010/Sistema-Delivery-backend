@@ -33,3 +33,18 @@ Os dois arquivos falharam com: `Failed to load url ./agruparEscolhas (resolved i
 - M6 controller ignora `invalidas`: teste de controller (500 em vez de 400).
 - M7 aceita quantidade 0 (`>= 0`): SOBREVIVEU no primeiro round (0 + 0 e igual a 0). Adicionado "quantidade 0 depois de valida tambem zera" ([{2},{0}] -> 0); ver resultado abaixo.
 - M7 apos o teste novo: morre em "quantidade 0 depois de valida tambem zera".
+
+## Rodada 2 (re-review)
+Regra unica no cabecalho: ignorado sem contar so `null`, `undefined`, boolean, array, `{}`, string vazia/so espacos; todo o resto que nao der id inteiro positivo ate 2147483647 conta em `invalidas`. Bruto que nao e array (e nao e null/undefined) devolve `invalidas: 1` sem iterar (`"123"`, `"12,15"`). Id em string so por `/^\s*\d+\s*$/` (sem hex, exponencial, `+7`, `"7abc"`). Parametro agora `unknown` (era `unknown[]`). Teste de controller afirma `details` `{ complementosInvalidos: 1 }` para `[{id:"abc"}]`, `[{complementId:7}]`, `"123"`, `"12,15"`, e zero pedidos criados. Suite 85/1133 verde, tsc limpo.
+
+Mutacoes (morreram por):
+- sem guarda de array: os 6 casos "bruto que nao e array".
+- sem regex + parseInt: `"7abc"`, `"7.5"`, `"1e3"`, `"+7"`, `{id:"7abc"}`, `{id:"7.5"}` ("conta como invalida e nao entra").
+- sem regex, Number: `"0x7"`, `"1e3"`, `"+7"`, `{id:"0x7"}`, `{id:"1e3"}`.
+- regex sem ancora final: `"0x7"`, `"1e3"` (e variantes em objeto).
+- remover `trim() === ""`: "ignora sem contar so o que nao carrega intencao" e "string vazia e so espacos soltas sao ignoradas".
+- sem teto int4: `99999999999`, `2147483648`, `{id:2147483648}`, `"2147483648"`.
+- objeto vazio conta / array aninhado conta / boolean conta: "ignora sem contar so o que nao carrega intencao".
+- controller sem `details.complementosInvalidos`: os 4 casos do teste de controller.
+- controller ignora `invalidas`: os casos do teste de controller (500 em vez de 400).
+- `Number` -> `parseInt` com a regex presente: SOBREVIVE, e equivalente (a regex ja garante so digitos, os dois convertem igual). Sem a regex, `parseInt` morre como acima.

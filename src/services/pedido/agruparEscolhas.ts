@@ -12,16 +12,21 @@ import type { EscolhaDeOpcao } from "./validarEscolhas";
  * o id repetido derrubava o `findMany` (devolve uma linha para dois pedidos) e
  * violaria o unico (id_order_product, id_complement) da tabela de opcoes.
  *
- * DUAS CLASSES DE ENTRADA RUIM, tratadas de forma diferente de proposito:
- *  - Item SEM id nenhum (`null`, `undefined`, `{}`, `{ quantidade: 2 }`, uma
- *    string nao numerica como item inteiro) e lixo sem intencao: ignorado,
- *    nao conta.
- *  - Item que CARREGA um id que nao da para ler como inteiro positivo
- *    (`{ id: "abc" }`, `{ id: 7.5 }`, `{ id: null }`, `{ id: 0 }`) e uma
- *    tentativa de escolher algo. Descartar em silencio criaria o pedido SEM a
- *    opcao (cliente paga menos, cozinha nao ve o que pediu). Por isso e
- *    CONTADO em `invalidas`, e o chamador recusa o pedido com 400.
- * Id em string numerica (`"7"`) e variacao real de cliente: vira 7.
+ * UMA REGRA PARA ENTRADA RUIM:
+ *  - IGNORADO SEM CONTAR so o que nao carrega intencao nenhuma: `null`,
+ *    `undefined`, `true`/`false`, array, objeto vazio `{}`, string vazia ou
+ *    so de espacos.
+ *  - TODO O RESTO que nao produzir um id inteiro positivo dentro do int4
+ *    (1..2147483647) e CONTADO em `invalidas`: `"abc"`, `"7abc"`, `"7.5"`,
+ *    `{ id: "abc" }`, `{ id: null }`, `{ complementId: 7 }`, `{ quantidade: 2 }`,
+ *    `0`, negativos, ids acima do int4. Descartar isso em silencio criaria o
+ *    pedido SEM a opcao (cliente paga menos, cozinha nao ve o que pediu); o
+ *    chamador recusa com 400.
+ *  - Se `bruto` nem e array (e nao e `null`/`undefined`), devolve
+ *    `invalidas: 1` sem iterar: uma string e iteravel, e `"12,15"` viraria os
+ *    ids 1, 2 e 5, opcoes que o cliente nunca escolheu.
+ * Id em string so e aceito como digitos com espacos em volta (`" 7 "` vira 7).
+ * Sem `Number()`/`parseInt` solto: hex, exponencial, `+7` e `"7abc"` nao viram id.
  *
  * Quantidade:
  *  - ausente = 1;
@@ -33,35 +38,48 @@ import type { EscolhaDeOpcao } from "./validarEscolhas";
  *
  * Funcao pura: sem Prisma, sem `req`.
  */
-export function agruparEscolhas(bruto: unknown[]): {
+const INT4_MAX = 2147483647;
+
+export function agruparEscolhas(bruto: unknown): {
   escolhas: EscolhaDeOpcao[];
   invalidas: number;
 } {
+  if (bruto === null || bruto === undefined) {
+    return { escolhas: [], invalidas: 0 };
+  }
+  if (!Array.isArray(bruto)) {
+    return { escolhas: [], invalidas: 1 };
+  }
+
   const porId = new Map<number, number>();
   let invalidas = 0;
 
-  for (const item of bruto) {
+  for (const item of bruto as unknown[]) {
     let idBruto: unknown;
     let quantidade: unknown = 1;
-    if (typeof item === "number") {
-      idBruto = item;
+    if (item === null || item === undefined || typeof item === "boolean") {
+      continue;
+    } else if (Array.isArray(item)) {
+      continue;
     } else if (typeof item === "string") {
-      if (item.trim() === "" || Number.isNaN(Number(item))) continue;
+      if (item.trim() === "") continue;
       idBruto = item;
-    } else if (item !== null && typeof item === "object") {
+    } else if (typeof item === "object") {
       const o = item as { id?: unknown; quantidade?: unknown };
+      if (Object.keys(o).length === 0) continue;
       idBruto = o.id;
       if (o.quantidade !== undefined) quantidade = o.quantidade;
+    } else {
+      idBruto = item;
     }
-    if (idBruto === undefined) continue;
 
     const id =
       typeof idBruto === "number"
         ? idBruto
-        : typeof idBruto === "string" && idBruto.trim() !== ""
+        : typeof idBruto === "string" && /^\s*\d+\s*$/.test(idBruto)
           ? Number(idBruto)
           : NaN;
-    if (!Number.isInteger(id) || id <= 0) {
+    if (!Number.isInteger(id) || id <= 0 || id > INT4_MAX) {
       invalidas++;
       continue;
     }
