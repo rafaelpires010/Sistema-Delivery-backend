@@ -512,7 +512,7 @@ export const createOrder = async (req: Request, res: Response) => {
       }
 
       /**
-       * O PRECO E DO BANCO — AGORA O DO PRODUTO TAMBEM.
+       * O PRECO DO ITEM E DO BANCO — AGORA O DO PRODUTO TAMBEM.
        *
        * Comeca em `product.preco`, a linha que este mesmo laco acabou de ler
        * do banco, e nao em `item.product.preco`, que era um numero do corpo
@@ -521,8 +521,14 @@ export const createOrder = async (req: Request, res: Response) => {
        * A VERSAO ANTERIOR DESTE COMENTARIO ESCONDIA O FURO: ela afirmava que
        * esta conta era "a AUTORIDADE" e que "o total do carrinho nunca e
        * aceito como veio". Era verdade so das OPCOES — a base do item vinha
-       * do navegador. Quem lesse o comentario parava de procurar exatamente
-       * onde estava o problema. Agora a frase vale para a conta inteira.
+       * do navegador, e quem lesse o comentario parava de procurar
+       * exatamente onde estava o problema.
+       *
+       * ENTAO O ESCOPO AQUI E O ITEM, E SO ELE. O que ainda vem do corpo sem
+       * o servidor conferir: `shippingValue`, que entra inteiro em
+       * `finalPrice` e em `Order.shippingPrice`, e `changeFor`, que vira
+       * `Order.troco`. Repetir "a conta inteira" seria cometer de novo o
+       * exagero que este comentario veio consertar.
        */
       let itemPrice = product.preco;
       const opcoesDaLinha: {

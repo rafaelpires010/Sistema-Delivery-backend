@@ -94,6 +94,11 @@ model Order_Product {
   id_produto    Int?
   nome_produto  String
   preco_produto Float
+  /// Unidades DO PRODUTO nesta linha. Nao confundir com
+  /// `Order_Product_Complement.quantidade`, que tem o mesmo nome e o mesmo
+  /// tipo a um nivel de distancia dentro de `include: { opcoes: true }` e
+  /// conta unidades da OPCAO por unidade deste produto. O total de uma opcao
+  /// na linha e o produto dos dois.
   quantidade    Int
   /// LEGADO, em vias de sair. Relacao m-n IMPLICITA (tabela
   /// `_ComplementToOrder_Product`), cujo par (linha, opcao) e unico — e por
@@ -128,9 +133,18 @@ model Order_Product_Complement {
   id_order_product Int
   complement       Complement    @relation(fields: [id_complement], references: [id], onDelete: Cascade)
   id_complement    Int
-  /// Quantas unidades DESTA opcao nesta linha do pedido. Default 1 para que
-  /// um escritor que ainda nao conhece a coluna grave a leitura antiga
-  /// ("escolhida uma vez") em vez de zero unidades.
+  /// Quantas unidades DESTA opcao POR UNIDADE DO PRODUTO — NAO o total da
+  /// linha. Para o total, MULTIPLIQUE por `Order_Product.quantidade`.
+  ///
+  /// 2 pizzas com 2 bacons cada gravam `Order_Product.quantidade = 2` e
+  /// `Order_Product_Complement.quantidade = 2`, e sao QUATRO bacons. Quem
+  /// imprimir "2x" a partir desta coluna sozinha manda a cozinha montar
+  /// metade do pedido. E a mesma leitura de `preco_unitario` logo abaixo: o
+  /// preco de UMA unidade, que entra no preco do ITEM antes de o item ser
+  /// multiplicado pela quantidade do produto.
+  ///
+  /// Default 1 para que um escritor que ainda nao conhece a coluna grave a
+  /// leitura antiga ("escolhida uma vez") em vez de zero unidades.
   quantidade       Int           @default(1)
   /// O preco de UMA unidade, ja resolvido: `Complement.precoNoGrupo` quando
   /// ha um (inclusive ZERO, que diz "ja esta paga no combo"), senao o preco

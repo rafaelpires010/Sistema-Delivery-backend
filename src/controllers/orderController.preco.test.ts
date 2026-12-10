@@ -29,7 +29,13 @@ function mockRes() {
 
 const SLUG = "test-preco";
 
-async function montar(opts: { precoNoGrupo?: number | null; precoDaPizza?: number } = {}) {
+async function montar(
+  opts: {
+    precoNoGrupo?: number | null;
+    precoDaPizza?: number;
+    precoDoBacon?: number;
+  } = {}
+) {
   const tenant = await prismaTest.tenant.upsert({
     where: { slug: SLUG },
     update: {},
@@ -51,7 +57,7 @@ async function montar(opts: { precoNoGrupo?: number | null; precoDaPizza?: numbe
       id_tenant: tenant.id,
       id_category: cat.id,
       nome: "Bacon",
-      preco: 3,
+      preco: opts.precoDoBacon ?? 3,
       isComplement: true,
     },
   });
@@ -200,8 +206,15 @@ describe("preço do pedido", () => {
   });
 
   // Adendo, teste 7: o preco congela.
+  //
+  // `precoNoGrupo` 3 sobre um produto de 9 DE PROPOSITO: com os dois iguais,
+  // "ignorar o precoNoGrupo e gravar complement.product.preco" passava sem
+  // arranhao, e o teste so provava que um numero nao se mexeu sozinho.
   it("o preco_unitario gravado nao acompanha reajuste da opcao", async () => {
-    const { tenant, pizza, forma, opcao } = await montar({ precoNoGrupo: 3 });
+    const { tenant, pizza, forma, opcao } = await montar({
+      precoNoGrupo: 3,
+      precoDoBacon: 9,
+    });
 
     const res = await pedir(tenant.slug, forma.id, [
       {
@@ -213,10 +226,16 @@ describe("preço do pedido", () => {
       },
     ]);
     expect(res.statusCode).toBe(201);
+    // 59,90 + 3,00 (o preco DO GRUPO), e nao + 9,00 (o do produto).
+    expect(res.body.preco).toBeCloseTo(62.9, 2);
 
     await prismaTest.complement.update({
       where: { id: opcao.id },
       data: { precoNoGrupo: 99 },
+    });
+    await prismaTest.product.update({
+      where: { id: opcao.productId },
+      data: { preco: 77 },
     });
 
     const linhas = await prismaTest.$queryRawUnsafe<{ preco_unitario: number }[]>(
@@ -228,5 +247,11 @@ describe("preço do pedido", () => {
     );
     expect(linhas).toHaveLength(1);
     expect(linhas[0].preco_unitario).toBe(3);
+
+    // E o total do pedido, que e a autoridade, tambem nao se mexe.
+    const pedido = await prismaTest.order.findUniqueOrThrow({
+      where: { id: res.body.id },
+    });
+    expect(pedido.preco).toBeCloseTo(62.9, 2);
   });
 });

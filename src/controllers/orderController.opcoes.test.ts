@@ -18,10 +18,19 @@ import { diaDoCaixa } from "../services/financeiro/periodo";
  * nenhuma, em silêncio.
  */
 
-// Interruptor para o teste de atomicidade: a falha tem de acontecer DEPOIS
-// do insert de Order_Product e das duas escritas de opção.
+/**
+ * Interruptor para o teste de atomicidade.
+ *
+ * `aplicarMovimentos` roda DENTRO da transação, depois das duas escritas de
+ * opção, e recebe o próprio `tx` como primeiro argumento. Isso o torna o
+ * único ponto de onde dá para OLHAR o estado não-commitado: o mock conta a
+ * linha nova por `tx`, guarda o número, e só então estoura. Sem essa leitura
+ * o teste não distingue "escreveu dentro da transação" de "escreveu depois
+ * dela" — nos dois casos a tabela acaba vazia quando a transação explode.
+ */
 let falharNoEstoque = false;
 let vezesNoEstoque = 0;
+let opcoesVistasDentroDaTransacao: number | null = null;
 vi.mock("../services/estoque/aplicarMovimentos", async (importOriginal) => {
   const real = await importOriginal<
     typeof import("../services/estoque/aplicarMovimentos")
@@ -30,7 +39,19 @@ vi.mock("../services/estoque/aplicarMovimentos", async (importOriginal) => {
     ...real,
     aplicarMovimentos: async (...args: any[]) => {
       vezesNoEstoque++;
-      if (falharNoEstoque) throw new Error("falha proposital depois do insert");
+      if (falharNoEstoque) {
+        const tx = args[0];
+        const orderId = args[2]?.orderId;
+        const linhas = await tx.$queryRawUnsafe(
+          `SELECT COUNT(*)::int AS n
+             FROM "Order_Product_Complement" opc
+             JOIN "Order_Product" op ON op."id" = opc."id_order_product"
+            WHERE op."id_order" = $1`,
+          orderId
+        );
+        opcoesVistasDentroDaTransacao = linhas[0].n;
+        throw new Error("falha proposital depois do insert");
+      }
       return (real.aplicarMovimentos as any)(...args);
     },
   };
@@ -161,6 +182,7 @@ describe("createOrder grava a opção nas DUAS tabelas", () => {
   beforeEach(() => {
     falharNoEstoque = false;
     vezesNoEstoque = 0;
+    opcoesVistasDentroDaTransacao = null;
   });
 
   // Teste 1 do adendo.
@@ -287,6 +309,12 @@ describe("createOrder grava a opção nas DUAS tabelas", () => {
     // de graça em qualquer código que estoure antes de chegar aqui — e aí não
     // afirma atomicidade nenhuma.
     expect(vezesNoEstoque).toBe(1);
+    // A LINHA JÁ EXISTIA DENTRO DA TRANSAÇÃO, lida pelo próprio `tx` no
+    // instante anterior ao erro. É esta asserção que separa "escreveu dentro
+    // da transação" de "escreveu depois que ela voltou": um INSERT pós-commit
+    // satisfaz todas as outras deste teste, porque a transação explode antes
+    // de ele rodar e as tabelas ficam vazias do mesmo jeito.
+    expect(opcoesVistasDentroDaTransacao).toBe(1);
     expect(await prismaTest.order.count({ where: { id_tenant: tenant.id } })).toBe(
       antes
     );
@@ -352,5 +380,87 @@ describe("createOrder grava a opção nas DUAS tabelas", () => {
     const venda = resBalcao.body.vendas.find((v: any) => v.id === orderId);
     expect(venda).toBeDefined();
     expect(venda.itens[0].opcoes.length).toBeGreaterThan(0);
+  });
+
+  /**
+   * OS DOIS NÍVEIS DE `quantidade`, SEPARADOS.
+   *
+   * Todo o resto deste arquivo usa `qt: 1`, e aí `item.qt`, `sc.quantidade` e
+   * `item.qt * sc.quantidade` dão o mesmo número: trocar um pelo outro não
+   * quebra nada. Este teste é o único lugar onde os três são distinguíveis —
+   * e ele é também o único do repositório que afirma quanto insumo o
+   * `createOrder` baixa (o `orderController.estoque.test.ts` chama
+   * `consumoDoCarrinho` e `aplicarMovimentos` direto, sem passar pelo
+   * controller).
+   *
+   * 2 lanches, cada um com 2 cremosinhos = 2 lanches e QUATRO cremosinhos.
+   */
+  it("qt 2 com opção quantidade 2: estoque, as duas colunas e o total", async () => {
+    const { tenant, lanche, opcao, forma } = await montar();
+
+    const pao = await prismaTest.insumo.create({
+      data: { tenantId: tenant.id, nome: `Pão ${Date.now()}`, unidadeBase: "g" },
+    });
+    const creme = await prismaTest.insumo.create({
+      data: { tenantId: tenant.id, nome: `Creme ${Date.now()}`, unidadeBase: "g" },
+    });
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: tenant.id,
+        productId: lanche.id,
+        itens: { create: [{ insumoId: pao.id, quantidade: 100 }] },
+      },
+    });
+    await prismaTest.fichaTecnica.create({
+      data: {
+        tenantId: tenant.id,
+        // A ficha da OPÇÃO: `Complement.productId` é um Product como outro
+        // qualquer, e é dele que sai o consumo do adicional.
+        productId: opcao.productId,
+        itens: { create: [{ insumoId: creme.id, quantidade: 10 }] },
+      },
+    });
+
+    const res = await pedir(tenant.slug, forma.id, [
+      {
+        product: {
+          id: lanche.id,
+          selectedComplements: [{ id: opcao.id, quantidade: 2 }],
+        },
+        qt: 2,
+      },
+    ]);
+
+    expect(res.statusCode).toBe(201);
+
+    // (a) ESTOQUE. 2 lanches x 100 g de pão; 2 lanches x 2 cremosinhos x 10 g.
+    const movPao = await prismaTest.stockMovement.findMany({
+      where: { insumoId: pao.id },
+    });
+    expect(movPao).toHaveLength(1);
+    expect(movPao[0].quantidade.toString()).toBe("-200");
+
+    const movCreme = await prismaTest.stockMovement.findMany({
+      where: { insumoId: creme.id },
+    });
+    expect(movCreme).toHaveLength(1);
+    // -40, e não -20: a quantidade da opção multiplica a do produto. Baixar
+    // -20 tira do estoque da loja metade do creme que a cozinha gastou.
+    expect(movCreme[0].quantidade.toString()).toBe("-40");
+
+    // (b) AS DUAS COLUNAS `quantidade`, cada uma no seu nível.
+    const linha = await prismaTest.order_Product.findFirstOrThrow({
+      where: { id_order: res.body.id },
+    });
+    expect(linha.quantidade).toBe(2); // unidades DO PRODUTO
+
+    const novas = await opcoesNovas(res.body.id);
+    expect(novas).toHaveLength(1);
+    // unidades DA OPÇÃO POR UNIDADE DO PRODUTO — são 4 cremosinhos no total.
+    expect(novas[0].quantidade).toBe(2);
+    expect(novas[0].preco_unitario).toBe(2.5);
+
+    // (c) O TOTAL COBRADO: (20,00 + 2 x 2,50) x 2 = 50,00.
+    expect(res.body.preco).toBeCloseTo(50, 2);
   });
 });
