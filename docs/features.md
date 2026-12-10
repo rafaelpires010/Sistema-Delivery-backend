@@ -299,6 +299,14 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
     nova guarda o que o cliente pagou. Use `Order.preco` e
     `Order_Product.preco_produto` como autoridade do total; não recalcule total
     antigo a partir desta tabela.
+  - *Se algum banco já aplicou a versão de `438a56c`* (antes do índice, dos
+    CHECKs e do `lock_timeout`), ele fica **sem nada disso, para sempre e em
+    silêncio**: medi, e o `prisma migrate deploy` num arquivo já aplicado que
+    mudou **não reclama de checksum e não reaplica** — só diz "No pending
+    migrations". Produção e o banco de dev nunca aplicaram; o `foxdelivery_test`
+    aplicou e foi resetado. Quem tiver outro banco nessa situação precisa
+    dropar `Order_Product_Complement` e apagar a linha dessa migration em
+    `_prisma_migrations` antes de rodar o deploy de novo.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
