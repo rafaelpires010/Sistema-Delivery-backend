@@ -98,3 +98,29 @@ ORDER BY t.slug, p.nome;
 
 **Esperado: nenhuma linha.** Qualquer linha aqui precisa ser corrigida antes de
 rodar a migration.
+
+## 5. Grupos obrigatórios (`min_escolha > 0`) — a consulta mais importante
+
+A validação passa a rodar **mesmo quando o cliente não manda escolha nenhuma**.
+É o que faz `min_escolha` existir no servidor pela primeira vez. Consequência:
+**qualquer grupo com `min_escolha > 0` que a vitrine não mostre, ou que o
+cliente consiga pular, passa a recusar o pedido** — e hoje esse pedido fecha
+normalmente.
+
+```sql
+SELECT c.id, c.nome, c.titulo, c.min_escolha, c.max_escolha, c.ativo,
+       p.nome AS produto, p.ativo AS produto_ativo, t.slug AS loja
+FROM "Complements" c
+JOIN "Tenant" t ON t.id = c.id_tenant
+LEFT JOIN "Product" p ON p.id = c."productId"
+WHERE c.min_escolha > 0
+ORDER BY t.slug, p.nome, c.nome;
+```
+
+**Como ler:** para cada linha, abra o produto na loja e confira se o grupo
+aparece e se dá para avançar sem escolher. Se aparecer e for obrigatório na
+tela, está certo — a validação só vai repetir no servidor o que a tela já
+exige. Se **não** aparecer, ou se der para fechar o pedido sem ele, esse
+produto **para de vender** no dia do deploy. Corrija o cadastro antes.
+
+Nenhuma linha aqui = nada a fazer.
