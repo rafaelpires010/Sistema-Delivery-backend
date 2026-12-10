@@ -14,9 +14,11 @@ import type { EscolhaDeOpcao } from "./validarEscolhas";
  *
  * DOIS NIVEIS, nao confundir:
  *  - O TOPO (`bruto`): `null`/`undefined` = lista vazia. Qualquer outra coisa
- *    que nao seja array e payload malformado e vira 400, INCLUSIVE `""`, `{}`
- *    e boolean. Antes desta tarefa isso dava 500 (TypeError), e string e
- *    iteravel: foi assim que `"12,15"` virava as opcoes 1, 2 e 5.
+ *    que nao seja array e payload malformado: esta funcao devolve
+ *    `invalidas: 1` sem iterar, e o CHAMADOR e quem recusa com 400 — inclusive
+ *    para `""`, `{}` e boolean. Antes desta tarefa isso dava 500 (TypeError),
+ *    e string e iteravel: foi assim que `"12,15"` virava as opcoes 1, 2 e 5,
+ *    opcoes que o cliente nunca escolheu.
  *  - Os ELEMENTOS da lista, pela regra abaixo ("ignorado sem contar" vale so
  *    para elementos, nao para o topo).
  *
@@ -30,9 +32,6 @@ import type { EscolhaDeOpcao } from "./validarEscolhas";
  *    `0`, negativos, ids acima do int4. Descartar isso em silencio criaria o
  *    pedido SEM a opcao (cliente paga menos, cozinha nao ve o que pediu); o
  *    chamador recusa com 400.
- *  - Se `bruto` nem e array (e nao e `null`/`undefined`), devolve
- *    `invalidas: 1` sem iterar: uma string e iteravel, e `"12,15"` viraria os
- *    ids 1, 2 e 5, opcoes que o cliente nunca escolheu.
  * Id em string so e aceito como digitos com espacos em volta (`" 7 "` vira 7).
  * Sem `Number()`/`parseInt` solto: hex, exponencial, `+7` e `"7abc"` nao viram id.
  *
@@ -56,15 +55,22 @@ export function agruparEscolhas(bruto: unknown): {
     return { escolhas: [], invalidas: 0 };
   }
   if (!Array.isArray(bruto)) {
-    // Sentinela, nao contagem: `"12,15"` tem dois ids e ainda assim e 1. So o
-    // 400 le este numero; nao some-lo em log ou metrica como se fossem escolhas.
+    // Sentinela, nao contagem: `"12,15"` tem dois ids e ainda assim e 1.
+    // CUIDADO: o chamador devolve este numero no corpo do 400, como
+    // `details.complementosInvalidos` — nome de contagem, valor de sentinela.
+    // Nao some-lo em log nem em metrica como se fossem escolhas.
     return { escolhas: [], invalidas: 1 };
   }
+
+  // `Array.isArray` sobre `unknown` estreita para `any[]`, e ai cada `item`
+  // viria como `any` — o compilador pararia de exigir o narrowing que os ramos
+  // abaixo fazem. Reanotar devolve `unknown` a cada item.
+  const itens: unknown[] = bruto;
 
   const porId = new Map<number, number>();
   let invalidas = 0;
 
-  for (const item of bruto) {
+  for (const item of itens) {
     let idBruto: unknown;
     let quantidade: unknown = 1;
     if (item === null || item === undefined || typeof item === "boolean") {
