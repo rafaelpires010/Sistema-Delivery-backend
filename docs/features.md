@@ -325,6 +325,13 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
     aplicou e foi resetado. Quem tiver outro banco nessa situação precisa
     dropar `Order_Product_Complement` e apagar a linha dessa migration em
     `_prisma_migrations` antes de rodar o deploy de novo.
+- **`createOrder` busca complemento sem filtrar por tenant.** O `findMany` de
+  `Complement` em `orderController.ts` filtra só por `id`, nunca por
+  `id_tenant`. Um id de outra loja, se chegar, é encontrado e cobrado. Hoje
+  nenhum caminho conhecido manda id de outra loja — a `agruparEscolhas` passou
+  a recusar entrada malformada justamente para que nada invente id — mas a
+  defesa em profundidade está faltando. Achado pela review da Task 7; não é
+  dela consertar.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
