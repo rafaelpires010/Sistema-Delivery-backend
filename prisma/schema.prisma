@@ -135,11 +135,19 @@ model Order_Product_Complement {
   /// O preco de UMA unidade, ja resolvido: `Complement.precoNoGrupo` quando
   /// ha um (inclusive ZERO, que diz "ja esta paga no combo"), senao o preco
   /// do produto da opcao. Depois de gravado nao acompanha reajuste.
+  ///
+  /// CUIDADO AO LER HISTORICO: em linha criada pelo checkout isto e o que o
+  /// cliente pagou; em linha backfillada (pedido anterior a esta tabela) e o
+  /// que a opcao custa HOJE. Nada marca qual e qual. Quem le historico usa
+  /// `Order.preco` e `Order_Product.preco_produto` como autoridade do total e
+  /// NAO recalcula total antigo a partir desta tabela.
   preco_unitario   Float
 
   /// A mesma opcao aparece UMA vez por linha, com quantidade — nunca duas
   /// linhas. E a regra que substitui o id repetido no payload.
   @@unique([id_order_product, id_complement])
+  /// Sem isto apagar um Complement faz seq scan aqui (FK nao e indexada sozinha).
+  @@index([id_complement])
 }
 
 model Order_Status {

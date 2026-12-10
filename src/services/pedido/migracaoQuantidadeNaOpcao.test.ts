@@ -202,6 +202,29 @@ describe("ligacao explicita pedido<->opcao: o que a migracao deixou no banco", (
     expect(Number(linhas[0].n)).toBe(2);
   });
 
+  it("quantidade < 1 e preco_unitario negativo sao recusados pelo banco", async () => {
+    const { linhaId, opcaoAId, opcaoBId } = await criarLinhaDePedido("checks");
+    const inserir = (opcao: number, qtd: number, preco: number) =>
+      prismaTest.$executeRawUnsafe(`
+        INSERT INTO "${TABELA}" ("id_order_product", "id_complement", "quantidade", "preco_unitario")
+        VALUES (${linhaId}, ${opcao}, ${qtd}, ${preco})
+      `);
+
+    await expect(inserir(opcaoAId, 0, 5)).rejects.toThrow(/opcao_do_pedido_quantidade_minima/);
+    await expect(inserir(opcaoAId, -1, 5)).rejects.toThrow(/opcao_do_pedido_quantidade_minima/);
+    await expect(inserir(opcaoAId, 1, -0.01)).rejects.toThrow(/opcao_do_pedido_preco_nao_negativo/);
+    // zero e preco valido ("ja esta paga no combo")
+    await expect(inserir(opcaoBId, 1, 0)).resolves.toBeDefined();
+  });
+
+  it("id_complement tem indice proprio (apagar um complemento nao faz seq scan)", async () => {
+    const idx = await prismaTest.$queryRawUnsafe<{ indexname: string }[]>(`
+      SELECT indexname FROM pg_indexes
+      WHERE tablename = '${TABELA}' AND indexname = 'Order_Product_Complement_id_complement_idx'
+    `);
+    expect(idx).toHaveLength(1);
+  });
+
   it("a junção implicita antiga continua existindo durante a janela de deploy", async () => {
     // §7.2/§7.6: o backend sobe antes da loja, e num deploy rolante as
     // instancias que ainda nao reiniciaram escrevem na tabela antiga. Se
@@ -296,6 +319,14 @@ describe("backfill da ligacao: pedidos antigos atravessam com quantidade e preco
           `SELECT table_name FROM information_schema.tables WHERE table_name = '${TABELA}'`
         );
         expect(tabelaNovaAntes).toEqual([]); // o schema intermediario e mesmo o de antes
+
+        // Os espacos de id de Complement (1..4) e Order_Product (1000..) NAO
+        // podem se sobrepor. Num banco novo ambos comecam em 1, e uma mutacao
+        // que troque "A" por "B" no backfill passaria calada em parte: um id
+        // de Complement que por acaso tambem existe como Order_Product
+        // satisfaz a FK. Com a sequence deslocada, qualquer troca vira
+        // violacao de FK ou linha no lugar errado.
+        await temp.$executeRawUnsafe(`ALTER SEQUENCE "Order_Product_id_seq" RESTART WITH 1000`);
 
         // 3. Semeia pedidos na forma ANTIGA, em SQL cru (o Client deste
         //    processo nem conhece a tabela nova, e o schema aqui e o
@@ -403,7 +434,8 @@ describe("backfill da ligacao: pedidos antigos atravessam com quantidade e preco
           FROM "${TABELA}" ORDER BY "id_order_product", "id_complement"
         `);
 
-        // nenhuma ligacao perdida, nenhuma inventada
+        // nenhuma ligacao perdida, nenhuma inventada (o guard dentro da
+        // migration ja torna esta igualdade pre-condicao)
         expect(novas).toHaveLength(Number(ligacoesAntigas));
 
         // quantidade: UMA unidade por ligacao antiga (exato, nao aproximado:

@@ -281,6 +281,24 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
   opção junto e deixar a linha sobreviver à exclusão — o que custa uma coluna
   e muda o que a tela de complementos permite apagar. Enquanto não for
   decidido, fica como está.
+- **Runbook da migration `20261206120000_quantidade_na_opcao_do_pedido`**
+  (tabela `Order_Product_Complement`, com backfill).
+  - *Se falhar no meio:* o Postgres volta atrás inteira, mas sobra uma linha em
+    `_prisma_migrations` com `finished_at` NULL, e a partir daí **todo
+    `prisma migrate deploy` falha com P3009 e recusa aplicar QUALQUER
+    migration**. Recuperação:
+    `npx prisma migrate resolve --rolled-back "20261206120000_quantidade_na_opcao_do_pedido"`.
+    A falha mais provável é o `lock_timeout` de 5s (transação lenta em
+    `Order_Product`): é deliberado, tente de novo fora do pico.
+  - *Reverter:* role o **código** para trás, não o schema. Uma tabela a mais
+    não quebra um Prisma Client que não a conhece. `DROP TABLE` é último
+    recurso, e depois que a Task 6 subir ele apaga linhas de pedidos novos.
+  - *O arquivo NÃO é re-executável à mão.* Um `psql -f` falha no `CREATE
+    TABLE`, e quem tirar essa linha duplica o backfill contra o índice único.
+  - *Ler histórico:* linha backfillada guarda o preço de HOJE da opção; linha
+    nova guarda o que o cliente pagou. Use `Order.preco` e
+    `Order_Product.preco_produto` como autoridade do total; não recalcule total
+    antigo a partir desta tabela.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).

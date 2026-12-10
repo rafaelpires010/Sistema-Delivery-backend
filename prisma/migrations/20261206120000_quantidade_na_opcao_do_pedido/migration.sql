@@ -15,6 +15,16 @@
 -- rollout. O DROP vem numa migration propria, depois que os controllers
 -- escreverem e lerem "Order_Product_Complement".
 
+-- Os dois ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY abaixo tomam SHARE ROW
+-- EXCLUSIVE em "Order_Product" e em "Complement", que conflita com as escritas
+-- do checkout (ROW EXCLUSIVE). A fila de locks do Postgres e FIFO: uma
+-- transacao lenta segurando "Order_Product" faz o ALTER esperar, e todo
+-- checkout seguinte enfileira atras dele, sem limite. Com lock_timeout, o pior
+-- caso deixa de ser "checkout congelado" e passa a ser "o deploy falha limpo e
+-- tenta de novo fora do pico". SET LOCAL vale porque a migration roda numa
+-- transacao.
+SET LOCAL lock_timeout = '5s';
+
 -- CreateTable
 CREATE TABLE "Order_Product_Complement" (
     "id" SERIAL NOT NULL,
@@ -29,13 +39,41 @@ CREATE TABLE "Order_Product_Complement" (
 -- CreateIndex
 CREATE UNIQUE INDEX "Order_Product_Complement_id_order_product_id_complement_key" ON "Order_Product_Complement"("id_order_product", "id_complement");
 
+-- CreateIndex
+-- Postgres nao indexa coluna de FK sozinho. Sem este indice, apagar um
+-- complemento no painel (ON DELETE CASCADE) exigiria um seq scan nesta tabela,
+-- que cresce com o historico de pedidos para sempre. O unico acima so serve a
+-- direcao id_order_product; a tabela antiga indexava as duas.
+CREATE INDEX "Order_Product_Complement_id_complement_idx" ON "Order_Product_Complement"("id_complement");
+
 -- AddForeignKey
 ALTER TABLE "Order_Product_Complement" ADD CONSTRAINT "Order_Product_Complement_id_order_product_fkey" FOREIGN KEY ("id_order_product") REFERENCES "Order_Product"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "Order_Product_Complement" ADD CONSTRAINT "Order_Product_Complement_id_complement_fkey" FOREIGN KEY ("id_complement") REFERENCES "Complement"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
+-- Zero unidades e a negacao da razao de ser desta tabela: quantidade existe
+-- para dizer QUANTAS, e uma linha que diz "0" e uma opcao que nao foi pedida.
+ALTER TABLE "Order_Product_Complement"
+  ADD CONSTRAINT "opcao_do_pedido_quantidade_minima"
+  CHECK ("quantidade" >= 1);
+
+-- Mesmo argumento de "complemento_preco_nao_negativo", mais forte aqui:
+-- "preco_unitario" e a autoridade GRAVADA, nao um valor consultado. Negativo
+-- viraria desconto embutido que nenhuma tela mostra e que o total somaria.
+ALTER TABLE "Order_Product_Complement"
+  ADD CONSTRAINT "opcao_do_pedido_preco_nao_negativo"
+  CHECK ("preco_unitario" >= 0);
+
 -- BACKFILL das ligacoes existentes.
+--
+-- ATENCAO A QUEM LE HISTORICO: a linha backfillada e um fato DIFERENTE da
+-- linha futura. Futura = o que o cliente pagou. Backfillada = o que a opcao
+-- custa HOJE (o desenho §7.1 autoriza isso). Nada marca quais sao quais, entao
+-- quantidade * preco_unitario pode discordar de "Order"."preco" em todo pedido
+-- anterior a um reajuste. REGRA: quem le historico continua usando
+-- "Order"."preco" e "Order_Product"."preco_produto" como autoridade do total,
+-- e NAO recalcula total antigo a partir desta tabela.
 --
 -- Na junção implicita do Prisma, "A" e o id de Complement e "B" o de
 -- Order_Product (os nomes dos models em ordem alfabetica; ver
