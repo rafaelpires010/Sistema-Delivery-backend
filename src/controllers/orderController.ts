@@ -3,6 +3,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { ExtendedRequest } from "../types/extended-request";
 import { randomBytes } from "crypto";
+import { agruparEscolhas } from "../services/pedido/agruparEscolhas";
 import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
 import { carregarFichas } from "../services/estoque/carregarFichas";
 import { somaDasOpcoes } from "../services/cardapio/precoDaOpcao";
@@ -424,7 +425,11 @@ export const createOrder = async (req: Request, res: Response) => {
       }
 
       let itemPrice = item.product.preco;
-      const selectedComplements = item.product.selectedComplements ?? [];
+      // Entrada unica dos dois formatos (id repetido da loja antiga e
+      // {id, quantidade}): daqui para baixo so existe o formato agrupado.
+      const selectedComplements = agruparEscolhas(
+        item.product.selectedComplements ?? [],
+      );
 
       if (selectedComplements.length > 0) {
         // Buscar os complementos
