@@ -220,7 +220,9 @@ describe("ligacao explicita pedido<->opcao: o que a migracao deixou no banco", (
   it("id_complement tem indice proprio (apagar um complemento nao faz seq scan)", async () => {
     const idx = await prismaTest.$queryRawUnsafe<{ indexname: string }[]>(`
       SELECT indexname FROM pg_indexes
-      WHERE tablename = '${TABELA}' AND indexname = 'Order_Product_Complement_id_complement_idx'
+      WHERE schemaname = 'public'
+        AND tablename = '${TABELA}'
+        AND indexname = 'Order_Product_Complement_id_complement_idx'
     `);
     expect(idx).toHaveLength(1);
   });

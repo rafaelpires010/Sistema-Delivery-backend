@@ -78,3 +78,23 @@ pedir depois que a validação entrar.
 O banco de produção fica no VPS. As três consultas precisam rodar lá, e a
 leitura da consulta 2 depende de conhecer o cardápio — qual grupo é "escolha
 uma opção" e qual é "adicionais à vontade".
+
+## 4. Produto com preço negativo (pré-checagem da migration)
+
+`Product.preco` não tem CHECK no banco — só a API valida (`nonnegative`). Um
+preço negativo gravado por outro caminho seria herdado pelo backfill via
+`COALESCE(precoNoGrupo, Product.preco)` e **derrubaria a migration** no CHECK
+`opcao_do_pedido_preco_nao_negativo`. Falharia limpo, com rollback, mas
+travaria o deploy — e, pelo P3009, travaria todos os deploys seguintes até
+alguém rodar `migrate resolve --rolled-back`.
+
+```sql
+SELECT p.id, p.nome, p.preco, t.slug AS loja
+FROM "Product" p
+JOIN "Tenant" t ON t.id = p.id_tenant
+WHERE p.preco < 0
+ORDER BY t.slug, p.nome;
+```
+
+**Esperado: nenhuma linha.** Qualquer linha aqui precisa ser corrigida antes de
+rodar a migration.

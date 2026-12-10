@@ -299,6 +299,24 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
     nova guarda o que o cliente pagou. Use `Order.preco` e
     `Order_Product.preco_produto` como autoridade do total; não recalcule total
     antigo a partir desta tabela.
+  - *O que a migration NÃO cobre, e a instrução que vem disso:* o backfill roda
+    **uma vez**. Num deploy rolante, as instâncias que ainda não reiniciaram
+    continuam gravando só na junção antiga — é justamente por isso que ela fica
+    no ar. Esses pedidos **nunca** entram em `Order_Product_Complement`, e a
+    migration de contração que derruba a junção antiga os deixaria sem opção
+    nenhuma. **Portanto: a migration que der o `DROP` na junção antiga tem de
+    reexecutar o backfill com `ON CONFLICT DO NOTHING` logo antes do `DROP`**,
+    na mesma transação. É barato (no-op quando não há o que copiar) e é a única
+    janela em que a lacuna ainda dá para fechar.
+  - *Ordem no dia:* backup → migration → código novo. Confirmar sucesso: a
+    tabela `Order_Product_Complement` existe e carrega as duas constraints
+    (`opcao_do_pedido_quantidade_minima`, `opcao_do_pedido_preco_nao_negativo`)
+    e o índice `Order_Product_Complement_id_complement_idx`.
+  - *Se o `lock_timeout` disparar*, o erro é `canceling statement due to lock
+    timeout` (SQLSTATE 55P03). Ele é deliberado, não é defeito: significa que
+    havia transação segurando `Order_Product`. A migration volta atrás inteira,
+    **mas deixa a linha de falha em `_prisma_migrations`** — rode o
+    `migrate resolve --rolled-back` acima ANTES de tentar de novo, fora do pico.
   - *Se algum banco já aplicou a versão de `438a56c`* (antes do índice, dos
     CHECKs e do `lock_timeout`), ele fica **sem nada disso, para sempre e em
     silêncio**: medi, e o `prisma migrate deploy` num arquivo já aplicado que
