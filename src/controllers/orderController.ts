@@ -427,9 +427,15 @@ export const createOrder = async (req: Request, res: Response) => {
       let itemPrice = item.product.preco;
       // Entrada unica dos dois formatos (id repetido da loja antiga e
       // {id, quantidade}): daqui para baixo so existe o formato agrupado.
-      const selectedComplements = agruparEscolhas(
+      const { escolhas: selectedComplements, invalidas } = agruparEscolhas(
         item.product.selectedComplements ?? [],
       );
+      if (invalidas > 0) {
+        return res.status(400).json({
+          error: "Um ou mais complementos selecionados são inválidos.",
+          details: { complementosInvalidos: invalidas },
+        });
+      }
 
       if (selectedComplements.length > 0) {
         // Buscar os complementos

@@ -12,30 +12,59 @@ import type { EscolhaDeOpcao } from "./validarEscolhas";
  * o id repetido derrubava o `findMany` (devolve uma linha para dois pedidos) e
  * violaria o unico (id_order_product, id_complement) da tabela de opcoes.
  *
- * Regras:
- *  - entrada sem id inteiro (null, objeto vazio, string...) e ignorada;
- *  - quantidade ausente = 1;
- *  - quantidade presente mas invalida (nao inteira, <= 0) torna o id inteiro
- *    quantidade 0, para `validarEscolhas` recusar o pedido. Somar a invalida
- *    com outras linhas poderia mascarar o erro (-1 + 2 = 1);
+ * DUAS CLASSES DE ENTRADA RUIM, tratadas de forma diferente de proposito:
+ *  - Item SEM id nenhum (`null`, `undefined`, `{}`, `{ quantidade: 2 }`, uma
+ *    string nao numerica como item inteiro) e lixo sem intencao: ignorado,
+ *    nao conta.
+ *  - Item que CARREGA um id que nao da para ler como inteiro positivo
+ *    (`{ id: "abc" }`, `{ id: 7.5 }`, `{ id: null }`, `{ id: 0 }`) e uma
+ *    tentativa de escolher algo. Descartar em silencio criaria o pedido SEM a
+ *    opcao (cliente paga menos, cozinha nao ve o que pediu). Por isso e
+ *    CONTADO em `invalidas`, e o chamador recusa o pedido com 400.
+ * Id em string numerica (`"7"`) e variacao real de cliente: vira 7.
+ *
+ * Quantidade:
+ *  - ausente = 1;
+ *  - presente mas invalida (nao e numero inteiro > 0: `0`, `-1`, `1.5`,
+ *    `null`, `"2"`) torna o id inteiro quantidade 0, para `validarEscolhas`
+ *    recusar. Somar a invalida com outras linhas mascararia o erro
+ *    (-1 + 2 = 1);
  *  - a ordem e a da primeira aparicao de cada id.
  *
  * Funcao pura: sem Prisma, sem `req`.
  */
-export function agruparEscolhas(bruto: unknown[]): EscolhaDeOpcao[] {
+export function agruparEscolhas(bruto: unknown[]): {
+  escolhas: EscolhaDeOpcao[];
+  invalidas: number;
+} {
   const porId = new Map<number, number>();
+  let invalidas = 0;
 
   for (const item of bruto) {
-    let id: unknown;
+    let idBruto: unknown;
     let quantidade: unknown = 1;
     if (typeof item === "number") {
-      id = item;
+      idBruto = item;
+    } else if (typeof item === "string") {
+      if (item.trim() === "" || Number.isNaN(Number(item))) continue;
+      idBruto = item;
     } else if (item !== null && typeof item === "object") {
       const o = item as { id?: unknown; quantidade?: unknown };
-      id = o.id;
+      idBruto = o.id;
       if (o.quantidade !== undefined) quantidade = o.quantidade;
     }
-    if (typeof id !== "number" || !Number.isInteger(id)) continue;
+    if (idBruto === undefined) continue;
+
+    const id =
+      typeof idBruto === "number"
+        ? idBruto
+        : typeof idBruto === "string" && idBruto.trim() !== ""
+          ? Number(idBruto)
+          : NaN;
+    if (!Number.isInteger(id) || id <= 0) {
+      invalidas++;
+      continue;
+    }
 
     const valida =
       typeof quantidade === "number" &&
@@ -49,5 +78,8 @@ export function agruparEscolhas(bruto: unknown[]): EscolhaDeOpcao[] {
     }
   }
 
-  return [...porId].map(([id, quantidade]) => ({ id, quantidade }));
+  return {
+    escolhas: [...porId].map(([id, quantidade]) => ({ id, quantidade })),
+    invalidas,
+  };
 }
