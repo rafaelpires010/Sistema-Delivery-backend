@@ -12,7 +12,15 @@ import type { EscolhaDeOpcao } from "./validarEscolhas";
  * o id repetido derrubava o `findMany` (devolve uma linha para dois pedidos) e
  * violaria o unico (id_order_product, id_complement) da tabela de opcoes.
  *
- * UMA REGRA PARA ENTRADA RUIM:
+ * DOIS NIVEIS, nao confundir:
+ *  - O TOPO (`bruto`): `null`/`undefined` = lista vazia. Qualquer outra coisa
+ *    que nao seja array e payload malformado e vira 400, INCLUSIVE `""`, `{}`
+ *    e boolean. Antes desta tarefa isso dava 500 (TypeError), e string e
+ *    iteravel: foi assim que `"12,15"` virava as opcoes 1, 2 e 5.
+ *  - Os ELEMENTOS da lista, pela regra abaixo ("ignorado sem contar" vale so
+ *    para elementos, nao para o topo).
+ *
+ * UMA REGRA PARA ENTRADA RUIM NOS ELEMENTOS:
  *  - IGNORADO SEM CONTAR so o que nao carrega intencao nenhuma: `null`,
  *    `undefined`, `true`/`false`, array, objeto vazio `{}`, string vazia ou
  *    so de espacos.
@@ -48,13 +56,15 @@ export function agruparEscolhas(bruto: unknown): {
     return { escolhas: [], invalidas: 0 };
   }
   if (!Array.isArray(bruto)) {
+    // Sentinela, nao contagem: `"12,15"` tem dois ids e ainda assim e 1. So o
+    // 400 le este numero; nao some-lo em log ou metrica como se fossem escolhas.
     return { escolhas: [], invalidas: 1 };
   }
 
   const porId = new Map<number, number>();
   let invalidas = 0;
 
-  for (const item of bruto as unknown[]) {
+  for (const item of bruto) {
     let idBruto: unknown;
     let quantidade: unknown = 1;
     if (item === null || item === undefined || typeof item === "boolean") {

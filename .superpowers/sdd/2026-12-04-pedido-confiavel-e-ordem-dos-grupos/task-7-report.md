@@ -48,3 +48,10 @@ Mutacoes (morreram por):
 - controller sem `details.complementosInvalidos`: os 4 casos do teste de controller.
 - controller ignora `invalidas`: os casos do teste de controller (500 em vez de 400).
 - `Number` -> `parseInt` com a regex presente: SOBREVIVE, e equivalente (a regex ja garante so digitos, os dois convertem igual). Sem a regex, `parseInt` morre como acima.
+
+## Rodada 3
+- Cabecalho separa dois niveis: topo (`null`/`undefined` = vazio; qualquer nao-array, inclusive `""`, `{}`, boolean, e 400; antes dava 500 e string e iteravel) e elementos (regra "ignorado sem contar").
+- Comentario na guarda: `invalidas: 1` e sentinela, nao contagem.
+- Removido `bruto as unknown[]`. `?? []` do controller mantido.
+- Teste: `""`, `"  "` e `false` no `it.each` de "bruto que nao e array". Mutacao (topo trata string em branco como null): morre nos casos `("")` e `("  ")`.
+- Suite 85/1136 verde, tsc limpo. Obs: uma rodada completa teve 7 falhas em `insumoController.test.ts` e `movimentoController.test.ts` (banco compartilhado, fora do escopo); passam isoladas (103 testes) e na rodada completa seguinte.

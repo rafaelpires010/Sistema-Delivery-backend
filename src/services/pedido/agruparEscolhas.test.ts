@@ -76,7 +76,7 @@ describe("agruparEscolhas", () => {
     ]);
   });
 
-  it.each(["123", "12,15", {}, { id: 7 }, 7, true])(
+  it.each(["123", "12,15", "", "  ", {}, { id: 7 }, 7, true, false])(
     "bruto que nao e array (%j) vira 1 invalida sem iterar",
     (bruto) => {
       expect(agruparEscolhas(bruto)).toEqual({ escolhas: [], invalidas: 1 });
