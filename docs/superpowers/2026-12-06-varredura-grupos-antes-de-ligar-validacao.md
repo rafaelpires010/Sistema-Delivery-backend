@@ -99,28 +99,44 @@ ORDER BY t.slug, p.nome;
 **Esperado: nenhuma linha.** Qualquer linha aqui precisa ser corrigida antes de
 rodar a migration.
 
-## 5. Grupos obrigatórios (`min_escolha > 0`) — a consulta mais importante
+## 5. Grupos obrigatórios que a vitrine não consegue oferecer — a consulta mais importante
 
 A validação passa a rodar **mesmo quando o cliente não manda escolha nenhuma**.
-É o que faz `min_escolha` existir no servidor pela primeira vez. Consequência:
-**qualquer grupo com `min_escolha > 0` que a vitrine não mostre, ou que o
-cliente consiga pular, passa a recusar o pedido** — e hoje esse pedido fecha
-normalmente.
+É o que faz `min_escolha` existir no servidor pela primeira vez.
+
+E o risco não é só "a vitrine não mostra o grupo". O cardápio público filtra as
+opções pelo **produto da opção** (`ativo` e, com `estoqueFechaCardapio` ligado,
+estoque). `validarEscolhas` não sabe disso: ele lê todas as opções do grupo e
+cobra o mínimo de qualquer jeito. Então:
+
+> O lojista desativa a "Coca-Cola", ou ela sai de estoque. O grupo "Escolha o
+> refrigerante", com `min_escolha = 1`, passa a aparecer **vazio** na vitrine.
+> O cliente não tem o que escolher, e o produto inteiro passa a tomar 400 no
+> checkout — sem ninguém ter encostado em `min_escolha`.
+
+Esta consulta mostra o mínimo **ao lado de quantas opções a vitrine ainda
+consegue oferecer**. Troque o slug pela loja que for conferir.
 
 ```sql
-SELECT c.id, c.nome, c.titulo, c.min_escolha, c.max_escolha, c.ativo,
-       p.nome AS produto, p.ativo AS produto_ativo, t.slug AS loja
+SELECT c.id AS grupo_id, COALESCE(c.titulo, c.nome) AS grupo,
+       c.min_escolha, c.max_escolha, c.max_por_opcao,
+       p.id AS produto_id, p.nome AS produto,
+       COUNT(*) FILTER (WHERE i.ativo AND po.ativo) AS opcoes_oferecidas
 FROM "Complements" c
-JOIN "Tenant" t ON t.id = c.id_tenant
-LEFT JOIN "Product" p ON p.id = c."productId"
-WHERE c.min_escolha > 0
-ORDER BY t.slug, p.nome, c.nome;
+JOIN "_ComplementsToProduct" cp ON cp."A" = c.id
+JOIN "Product" p ON p.id = cp."B"
+LEFT JOIN "Complement" i ON i."complementsId" = c.id
+LEFT JOIN "Product" po ON po.id = i."productId"
+WHERE c.id_tenant = (SELECT id FROM "Tenant" WHERE slug = 'jamal-buurger')
+  AND c.ativo AND p.ativo AND COALESCE(c.min_escolha, 0) > 0
+GROUP BY c.id, c.titulo, c.nome, c.min_escolha, c.max_escolha, c.max_por_opcao,
+         p.id, p.nome
+ORDER BY opcoes_oferecidas ASC;
 ```
 
-**Como ler:** para cada linha, abra o produto na loja e confira se o grupo
-aparece e se dá para avançar sem escolher. Se aparecer e for obrigatório na
-tela, está certo — a validação só vai repetir no servidor o que a tela já
-exige. Se **não** aparecer, ou se der para fechar o pedido sem ele, esse
-produto **para de vender** no dia do deploy. Corrija o cadastro antes.
+**Como ler:** toda linha com `opcoes_oferecidas = 0` é um produto que **para de
+fechar pedido** no dia do deploy. Linha com `opcoes_oferecidas < min_escolha`
+também. Para as demais, abra o produto na loja e confira se o grupo aparece e
+se dá para avançar sem escolher — se der, esse produto também para.
 
-Nenhuma linha aqui = nada a fazer.
+Nenhuma linha = nada a fazer.
