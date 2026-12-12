@@ -77,4 +77,44 @@ describe("consumoDoCarrinho", () => {
       { productId: 3, quantidade: 3 },
     ]);
   });
+
+  it("duas unidades de uma opcao baixam duas do insumo", () => {
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 }, quantidade: 2 }] }, qt: 1 },
+    ]);
+    expect(r).toEqual([
+      { productId: 1, quantidade: 1 },
+      { productId: 2, quantidade: 2 },
+    ]);
+  });
+
+  it("multiplica pela quantidade do item tambem", () => {
+    // 2 pizzas x 2 bacons = 4
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 }, quantidade: 2 }] }, qt: 2 },
+    ]);
+    expect(r).toEqual([
+      { productId: 1, quantidade: 2 },
+      { productId: 2, quantidade: 4 },
+    ]);
+  });
+
+  it("id repetido sem quantidade continua somando como hoje", () => {
+    // Nao-regressao do balcao: ele repete o id em vez de passar quantidade.
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 } }, { product: { id: 2 } }] }, qt: 1 },
+    ]);
+    const total = r.filter((x) => x.productId === 2).reduce((a, x) => a + x.quantidade, 0);
+    expect(total).toBe(2);
+  });
+
+  it("quantidade ausente vale 1", () => {
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 } }] }, qt: 3 },
+    ]);
+    expect(r).toEqual([
+      { productId: 1, quantidade: 3 },
+      { productId: 2, quantidade: 3 },
+    ]);
+  });
 });

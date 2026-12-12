@@ -5,13 +5,18 @@ import type { CartItemLike, FichaResolvida, ItemConsumo } from "./types";
  * Achata o carrinho em produtos consumidos. Um adicional é um Product
  * como qualquer outro — e é consumido tantas vezes quanto o item que o
  * carrega: 2 pizzas com bacon extra consomem 2 porções de bacon.
+ *
+ * Aceita duas formas de dizer "duas unidades da opção", e as duas convergem
+ * no mesmo consumo total: repetir o id (`[{X}, {X}]`, como o balcão faz) ou
+ * informar `{ product: {X}, quantidade: 2 }`. `quantidade` ausente vale 1.
+ * O consumo final é `item.qt * quantidade`.
  */
 export function consumoDoCarrinho(cart: CartItemLike[]): ItemConsumo[] {
   const out: ItemConsumo[] = [];
   for (const item of cart) {
     out.push({ productId: item.product.id, quantidade: item.qt });
     for (const c of item.product.selectedComplements ?? []) {
-      out.push({ productId: c.product.id, quantidade: item.qt });
+      out.push({ productId: c.product.id, quantidade: item.qt * (c.quantidade ?? 1) });
     }
   }
   return out;
