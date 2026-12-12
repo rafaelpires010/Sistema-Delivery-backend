@@ -335,3 +335,26 @@ sete rotas de `/groups`; o resto da varredura não foi feito.
 - Botões de exportar sem `onClick` em `Reports.tsx` (painel).
 - Categoria "Destaques" vazia no cardápio da Ilma's.
 - Migração de `strictNullChecks` (loja e painel).
+
+### Por que o backend sobe ANTES da loja (conferido contra `main`, nao deduzido)
+
+A ordem backend → loja → painel nao e arbitraria. Conferi o codigo que esta em
+producao hoje (`git show main:src/controllers/orderController.ts`):
+
+- `:438` — `connect: selectedComplements.map((sc) => ({ id: sc.id }))`
+- `:403` — `if (complements.length !== selectedComplements.length)`
+
+**Se a loja subisse primeiro**, ela mandaria `{id, quantidade}` para o servidor
+antigo. Esse servidor le so `sc.id`, ignora `quantidade`, e a checagem de `:403`
+**passa** (uma entrada enviada, uma encontrada). Resultado: "2x Coca" entra como
+**1x Coca**, e o cliente e **cobrado por 1**. Perda de dinheiro silenciosa, em
+todo pedido com opcao repetida, durante toda a janela.
+
+**Com o backend primeiro**, a loja antiga continua mandando ids repetidos e o
+servidor novo agrupa (Tasks 5 e 7). O unico custo da janela: a loja antiga nao
+sabe mostrar bem a mensagem de 400 (isso e da Task 10), entao um cliente que
+monte um pedido que viole a regra nova ve um erro generico em vez do texto do
+servidor. A Vercel sobe a loja em minutos apos o merge.
+
+**Erro generico por alguns minutos e muito mais barato que cobrar a menos.**
+Nao inverta a ordem.
