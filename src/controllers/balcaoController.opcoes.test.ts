@@ -471,8 +471,11 @@ describe("a venda de balcao grava a opcao nas DUAS tabelas", () => {
         { opcao: opcaoGratis.id, quantidade: 1, preco: 0 },
       ].sort(porOpcao)
     );
-    // LINHA 2 tem a dela. Esta e a asercao que morre se o `INSERT` usar
-    // sempre o id da primeira linha: a segunda fica sem opcao nenhuma.
+    // LINHA 2 tem a dela, e so a dela.
+    // Atencao ao depurar: se o `INSERT` usar sempre o id da primeira linha,
+    // quem morre primeiro e a asercao da LINHA 1 logo acima (ela recebe uma
+    // terceira entrada, que e a opcao desta linha aqui). O teste para na
+    // primeira falha, entao esta asercao nem chega a rodar nesse caso.
     expect(novasDe(linha2.id)).toEqual([
       { opcao: opcaoBarbecue.id, quantidade: 1, preco: 1.5 },
     ]);
