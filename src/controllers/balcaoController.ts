@@ -4,7 +4,13 @@ import { prisma } from "../lib/prisma";
 import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
 import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
 import { carregarFichas } from "../services/estoque/carregarFichas";
-import { somaDasOpcoes } from "../services/cardapio/precoDaOpcao";
+import { precoDaOpcao, somaDasOpcoes } from "../services/cardapio/precoDaOpcao";
+import { agruparEscolhas } from "../services/pedido/agruparEscolhas";
+import {
+  validarEscolhas,
+  type EscolhaDeOpcao,
+  type GrupoParaValidar,
+} from "../services/pedido/validarEscolhas";
 import {
   conferirRecebido,
   lerVenda,
@@ -98,17 +104,113 @@ export const registrarVenda = async (req: Request, res: Response) => {
     const opcaoPorId = new Map(opcoes.map((o) => [o.id, o]));
 
     /**
+     * AS REGRAS DO LOJISTA VALEM AQUI TAMBEM, ANTES DE QUALQUER ESCRITA.
+     *
+     * O balcao decidia preco no servidor (que e o caminho certo, e o delivery
+     * acabou de copia-lo) mas nao validava escolha nenhuma: `min_escolha`,
+     * `max_escolha` e `max_por_opcao` so existiam na tela do tablet. A mesma
+     * regra valendo num caminho e nao no outro e pior que nao valer em
+     * nenhum — e o balcao e o caminho que a loja usa o dia inteiro.
+     *
+     * MESMA FORMA DO `createOrder` (orderController.ts): agrupar, ler os
+     * grupos do produto e do tenant, `validarEscolhas`, 400 com a mensagem
+     * que o validador produz. Duas implementacoes da mesma regra divergem.
+     *
+     * O payload do balcao diz "2x" REPETINDO o id, e `validarEscolhas` conta
+     * unidades somadas em `{ id, quantidade }`: sem `agruparEscolhas` no meio,
+     * quatro repeticoes passariam como quatro escolhas de uma unidade e o
+     * limite por opcao nunca seria testado.
+     */
+    const grupoCache = new Map<number, GrupoParaValidar[]>();
+    const gruposDoProduto = async (productId: number) => {
+      const cacheado = grupoCache.get(productId);
+      if (cacheado) return cacheado;
+      // Os grupos vem do PRODUTO e do TENANT, a mesma clausula do
+      // `createOrder`. Grupo inativo fica de fora: ele nao cobra minimo nem
+      // oferece opcao.
+      const grupos = await prisma.complements.findMany({
+        where: {
+          id_tenant: tenant.id,
+          ativo: true,
+          products: { some: { id: productId } },
+        },
+        select: {
+          id: true,
+          nome: true,
+          titulo: true,
+          min_escolha: true,
+          max_escolha: true,
+          max_por_opcao: true,
+          items: { select: { id: true, ativo: true } },
+        },
+      });
+      grupoCache.set(productId, grupos);
+      return grupos;
+    };
+
+    /** As escolhas de cada item, agrupadas, na ordem de `venda.itens`. */
+    const escolhasPorItem: EscolhaDeOpcao[][] = [];
+    for (const item of venda.itens) {
+      const { escolhas, invalidas } = agruparEscolhas(item.complementIds);
+      /**
+       * `lerVenda` ja recusa id que nao seja inteiro positivo, entao hoje
+       * `invalidas` nao tem como ser > 0 por aqui. Fica porque e a mesma
+       * forma do `createOrder` e porque descartar escolha em silencio grava a
+       * venda SEM a opcao: o cliente paga menos e a cozinha monta outro
+       * lanche. Se um dia a leitura do corpo afrouxar, isto e o que recusa.
+       */
+      if (invalidas > 0) {
+        return res.status(400).json({
+          error: "Há opção inválida na venda.",
+          details: { complementosInvalidos: invalidas },
+        });
+      }
+
+      /**
+       * RODA SEMPRE, inclusive com a lista vazia — e assim que `min_escolha`
+       * passa a existir no servidor. Validar so quando o tablet mandou alguma
+       * opcao deixaria o grupo obrigatorio ser pulado simplesmente nao
+       * mandando nada, que e a forma mais facil de burlar.
+       */
+      const violacoes = validarEscolhas(
+        await gruposDoProduto(item.productId),
+        escolhas
+      );
+      if (violacoes.length > 0) {
+        return res.status(400).json({
+          // A mensagem nomeia o grupo como ele aparece no cardapio; sem isso
+          // quem esta no caixa leria "complemento 37" com o cliente na frente.
+          error: violacoes[0].mensagem,
+          details: { violacoes },
+        });
+      }
+
+      escolhasPorItem.push(escolhas);
+    }
+
+    /**
      * O preco de cada linha: o do produto mais as opcoes, pela MESMA funcao
      * que o pedido de delivery usa. Duas contas para o mesmo preco acabariam
      * divergindo, e o balcao cobraria diferente da vitrine pelo mesmo lanche.
+     *
+     * `opcoes` carrega QUANTAS unidades e por QUANTO cada unidade saiu — os
+     * dois numeros que a tabela nova grava e que a junção antiga nao tem onde
+     * guardar. O preco e o RESOLVIDO (`precoNoGrupo ?? preco do produto`),
+     * pela mesma `precoDaOpcao` que `somaDasOpcoes` usa na linha acima: um
+     * `precoNoGrupo` de 0 e decisao do lojista e sobrevive como 0.
      */
-    const linhas = venda.itens.map((item) => {
+    const linhas = venda.itens.map((item, indice) => {
       const produto = porId.get(item.productId)!;
       const escolhidas = item.complementIds.map((id) => opcaoPorId.get(id)!);
       const precoUnitario = new Prisma.Decimal(produto.preco.toFixed(2)).add(
         new Prisma.Decimal(somaDasOpcoes(escolhidas).toFixed(2))
       );
-      return { item, produto, precoUnitario };
+      const opcoesDaLinha = escolhasPorItem[indice].map((escolha) => ({
+        id_complement: escolha.id,
+        quantidade: escolha.quantidade,
+        preco_unitario: precoDaOpcao(opcaoPorId.get(escolha.id)!),
+      }));
+      return { item, produto, precoUnitario, opcoes: opcoesDaLinha };
     });
 
     const total = totalDaVenda(
@@ -172,23 +274,71 @@ export const registrarVenda = async (req: Request, res: Response) => {
             ...(venda.cliente
               ? { order_user: { create: { nome: venda.cliente, telefone: "" } } }
               : {}),
-            products: {
-              create: linhas.map(({ item, produto }) => ({
-                nome_produto: produto.nome,
-                preco_produto: produto.preco,
-                quantidade: item.quantidade,
-                product: { connect: { id: produto.id } },
-                complements: {
-                  connect: item.complementIds.map((id) => ({ id })),
-                },
-              })),
-            },
+            // As linhas da venda NAO entram aninhadas aqui: cada uma e criada
+            // logo abaixo para que o seu `id` volte, e e com esse id que a
+            // opcao e gravada na tabela nova. Mapear de volta o resultado de
+            // um create aninhado seria ambiguo com o mesmo produto duas vezes
+            // na mesma venda.
             statuses: {
               create: { status: STATUS_BALCAO, created_at: new Date() },
             },
           },
           select: { id: true, dataHora_order: true },
         });
+
+        /**
+         * DUAL-WRITE: a opcao vai para as DUAS tabelas, na mesma transacao da
+         * venda. Igual ao `createOrder` — e pelo mesmo motivo.
+         *
+         * `Order_Product_Complement` e a ligacao de verdade — quantidade e
+         * preco congelado. `Order_Product.complements` (a junção implicita
+         * `_ComplementToOrder_Product`) tem unico em (A,B): A LINHA LEGADA E
+         * UMA SOMBRA SEM QUANTIDADE, UM PAR POR OPCAO DISTINTA. "2x Bacon"
+         * fisicamente nao cabe nela, entao leitor legado conta a menos e
+         * re-precifica durante a janela de migracao — ISSO E ESPERADO, NAO E
+         * BUG (desenho §7.2).
+         *
+         * Nao "consertar" apagando a escrita legada: a 2a via do balcao
+         * (`listarVendas`, logo abaixo neste arquivo) e a COMANDA DA COZINHA
+         * ainda leem `complements`, e sem ela a venda sairia SEM OPCAO
+         * NENHUMA, em silencio, no unico lugar onde ninguem olha uma tela.
+         *
+         * A tabela nova vai por SQL cru: o Prisma Client gerado nesta maquina
+         * ainda nao a conhece (`prisma generate` falha com EPERM aqui).
+         */
+        for (const { item, produto, opcoes: opcoesDaLinha } of linhas) {
+          const linhaDaVenda = await tx.order_Product.create({
+            data: {
+              order: { connect: { id: ordem.id } },
+              product: { connect: { id: produto.id } },
+              nome_produto: produto.nome,
+              preco_produto: produto.preco,
+              quantidade: item.quantidade,
+              // A sombra legada: um par por opcao distinta, sem quantidade.
+              complements: {
+                connect: opcoesDaLinha.map((o) => ({ id: o.id_complement })),
+              },
+            },
+            select: { id: true },
+          });
+
+          for (const opcao of opcoesDaLinha) {
+            // `quantidade` e a da OPCAO, nao a do produto, e e POR UNIDADE DO
+            // PRODUTO — nao o total da linha (2 lanches x 2 bacons grava 2 e
+            // 2, que sao quatro bacons). Os dois campos tem o mesmo nome e o
+            // mesmo tipo, a um nivel de distancia. E o `@default(1)` do schema
+            // torna a coluna opcional no create, o que faz um escritor
+            // distraido gravar 1 em silencio — que e o bug que esta feature
+            // existe para consertar.
+            await tx.$executeRawUnsafe(
+              `INSERT INTO "Order_Product_Complement" ("id_order_product", "id_complement", "quantidade", "preco_unitario") VALUES ($1, $2, $3, $4)`,
+              linhaDaVenda.id,
+              opcao.id_complement,
+              opcao.quantidade,
+              opcao.preco_unitario
+            );
+          }
+        }
 
         if (consumo.size > 0) {
           await aplicarMovimentos(
