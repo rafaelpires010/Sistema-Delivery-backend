@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { Prisma } from "@prisma/client";
 import { prismaTest, limparEstoque } from "../test/db";
 import { registrarVenda } from "./balcaoController";
@@ -17,6 +17,58 @@ import { registrarVenda } from "./balcaoController";
  * nova guarda a quantidade e o preco congelado, e a legada continua como
  * sombra — um par por opcao distinta — para os leitores ainda nao migrados.
  */
+
+/**
+ * Interruptor para o teste de atomicidade.
+ *
+ * `aplicarMovimentos` roda DENTRO da transacao da venda, depois das duas
+ * escritas de opcao, e recebe o proprio `tx` como primeiro argumento. Isso o
+ * torna o unico ponto de onde da para OLHAR o estado nao-commitado: o mock
+ * conta as duas tabelas por `tx`, guarda os numeros, e so entao estoura.
+ *
+ * Sem essa leitura o teste nao distingue "escreveu dentro da transacao" de
+ * "escreveu depois dela" — nos dois casos as tabelas acabam vazias quando a
+ * transacao explode. As DUAS contagens importam: contar so a tabela nova
+ * deixaria passar quem trocasse o `connect` legado por um `update`
+ * pos-commit.
+ */
+let falharNoEstoque = false;
+let vezesNoEstoque = 0;
+let opcoesVistasDentroDaTransacao: number | null = null;
+let legadasVistasDentroDaTransacao: number | null = null;
+vi.mock("../services/estoque/aplicarMovimentos", async (importOriginal) => {
+  const real = await importOriginal<
+    typeof import("../services/estoque/aplicarMovimentos")
+  >();
+  return {
+    ...real,
+    aplicarMovimentos: async (...args: any[]) => {
+      vezesNoEstoque++;
+      if (falharNoEstoque) {
+        const tx = args[0];
+        const orderId = args[2]?.orderId;
+        const novas = await tx.$queryRawUnsafe(
+          `SELECT COUNT(*)::int AS n
+             FROM "Order_Product_Complement" opc
+             JOIN "Order_Product" op ON op."id" = opc."id_order_product"
+            WHERE op."id_order" = $1`,
+          orderId
+        );
+        opcoesVistasDentroDaTransacao = novas[0].n;
+        const legadas = await tx.$queryRawUnsafe(
+          `SELECT COUNT(*)::int AS n
+             FROM "_ComplementToOrder_Product" j
+             JOIN "Order_Product" op ON op."id" = j."B"
+            WHERE op."id_order" = $1`,
+          orderId
+        );
+        legadasVistasDentroDaTransacao = legadas[0].n;
+        throw new Error("falha proposital depois do insert");
+      }
+      return (real.aplicarMovimentos as any)(...args);
+    },
+  };
+});
 
 function mockRes() {
   const res: any = {};
@@ -206,6 +258,10 @@ const contarLegadas = async (idComplement: number) =>
 
 describe("a venda de balcao grava a opcao nas DUAS tabelas", () => {
   beforeEach(async () => {
+    falharNoEstoque = false;
+    vezesNoEstoque = 0;
+    opcoesVistasDentroDaTransacao = null;
+    legadasVistasDentroDaTransacao = null;
     await limparEstoque();
   });
 
@@ -322,5 +378,54 @@ describe("a venda de balcao grava a opcao nas DUAS tabelas", () => {
     );
     expect(await contarNovas(opcao.id)).toBe(novasAntes);
     expect(await contarLegadas(opcao.id)).toBe(legadasAntes);
+  });
+
+  /**
+   * AS DUAS ESCRITAS ESTAO DENTRO DA TRANSACAO — e e so aqui que isso fica
+   * provado.
+   *
+   * O teste acima e o caminho do 400: ele para ANTES de a transacao abrir,
+   * entao nao distingue "escreveu dentro" de "escreveu depois". Quem movesse
+   * o `INSERT` para depois do `$transaction`, ou trocasse o `connect` por um
+   * `update` pos-commit, passaria em todos os outros deste arquivo: a venda
+   * que explode no meio deixa as tabelas vazias de qualquer jeito.
+   *
+   * A unica leitura que separa os dois casos e a que acontece por DENTRO do
+   * `tx`, no instante anterior ao erro — e e o mock de `aplicarMovimentos`
+   * que a faz.
+   */
+  it("falha depois do insert nao deixa linha em nenhuma das duas tabelas", async () => {
+    const { tenant, pix, lanche, opcao } = await cenario();
+
+    const pedidosAntes = await prismaTest.order.count({
+      where: { id_tenant: tenant.id },
+    });
+
+    falharNoEstoque = true;
+    const res = await vender(tenant.slug, {
+      formaPagamentoId: pix.id,
+      itens: [
+        { productId: lanche.id, quantidade: 1, complementIds: [opcao.id, opcao.id] },
+      ],
+    });
+
+    expect(res.statusCode).toBe(500);
+    // A falha tem de ser A NOSSA, e depois das duas escritas. Sem isto o
+    // teste passa de graca em qualquer codigo que estoure antes de chegar
+    // aqui — e ai nao afirma atomicidade nenhuma.
+    expect(vezesNoEstoque).toBe(1);
+
+    // AS DUAS JA EXISTIAM DENTRO DA TRANSACAO, lidas pelo proprio `tx`. Sao
+    // estas duas asercoes que matam o INSERT pos-commit e o `update` legado
+    // pos-commit; todo o resto do teste sobrevive aos dois.
+    expect(opcoesVistasDentroDaTransacao).toBe(1);
+    expect(legadasVistasDentroDaTransacao).toBe(1);
+
+    // E o rollback levou tudo: nem venda, nem linha nas duas tabelas.
+    expect(await prismaTest.order.count({ where: { id_tenant: tenant.id } })).toBe(
+      pedidosAntes
+    );
+    expect(await contarNovas(opcao.id)).toBe(0);
+    expect(await contarLegadas(opcao.id)).toBe(0);
   });
 });
