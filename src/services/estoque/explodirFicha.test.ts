@@ -100,12 +100,23 @@ describe("consumoDoCarrinho", () => {
   });
 
   it("id repetido sem quantidade continua somando como hoje", () => {
-    // Nao-regressao do balcao: ele repete o id em vez de passar quantidade.
+    // NAO-REGRESSAO DO BALCAO, com o caso real dele: ele repete o id em vez de
+    // passar quantidade, E vende mais de uma unidade do produto. `qt: 1` nao
+    // serviria de trava — com uma unidade as formulas erradas dao o mesmo
+    // numero da certa, entao o teste passaria com a conta trocada.
     const r = consumoDoCarrinho([
-      { product: { id: 1, selectedComplements: [{ product: { id: 2 } }, { product: { id: 2 } }] }, qt: 1 },
+      {
+        product: {
+          id: 1,
+          selectedComplements: [{ product: { id: 2 } }, { product: { id: 2 } }],
+        },
+        qt: 2,
+      },
     ]);
-    const total = r.filter((x) => x.productId === 2).reduce((a, x) => a + x.quantidade, 0);
-    expect(total).toBe(2);
+    const total = r
+      .filter((x) => x.productId === 2)
+      .reduce((a, x) => a + x.quantidade, 0);
+    expect(total).toBe(4);
   });
 
   it("quantidade ausente vale 1", () => {
