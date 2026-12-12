@@ -200,8 +200,22 @@ async function cenario() {
     // ZERO DELIBERADO: "aqui nao se cobra", e nao "nao definido".
     data: { complementsId: grupo.id, productId: cheddar.id, precoNoGrupo: 0 },
   });
+  // Uma TERCEIRA opcao, para a venda de duas linhas poder dar a cada linha
+  // opcoes diferentes das da outra — e ai ver qual linha ficou com o que.
+  const barbecue = await prismaTest.product.create({
+    data: {
+      id_tenant: tenant.id,
+      id_category: categoria.id,
+      nome: "Barbecue",
+      preco: 9,
+      isComplement: true,
+    },
+  });
+  const opcaoBarbecue = await prismaTest.complement.create({
+    data: { complementsId: grupo.id, productId: barbecue.id, precoNoGrupo: 1.5 },
+  });
 
-  return { tenant, pix, lanche, opcao, opcaoGratis, pao, creme };
+  return { tenant, pix, lanche, opcao, opcaoGratis, opcaoBarbecue, pao, creme };
 }
 
 async function vender(slug: string, body: any) {
@@ -232,6 +246,44 @@ function paresLegados(orderId: number) {
        JOIN "Order_Product" op ON op."id" = j."B"
       WHERE op."id_order" = $1
       ORDER BY j."A"`,
+    orderId
+  );
+}
+
+/**
+ * Cada opcao da venda COM O ID DA LINHA a que ela pertence.
+ *
+ * Contar opcoes do pedido inteiro nao basta: numa venda de duas linhas, uma
+ * escrita que pendurasse tudo na primeira linha daria a MESMA contagem total.
+ * O que distingue e de quem e cada opcao.
+ */
+function opcoesPorLinha(orderId: number) {
+  return prismaTest.$queryRawUnsafe<
+    {
+      id_order_product: number;
+      id_complement: number;
+      quantidade: number;
+      preco_unitario: number;
+    }[]
+  >(
+    `SELECT op."id" AS id_order_product, opc."id_complement",
+            opc."quantidade", opc."preco_unitario"
+       FROM "Order_Product" op
+       JOIN "Order_Product_Complement" opc ON opc."id_order_product" = op."id"
+      WHERE op."id_order" = $1
+      ORDER BY op."id", opc."id_complement"`,
+    orderId
+  );
+}
+
+/** O mesmo, para a sombra legada. "A" = Complement, "B" = Order_Product. */
+function legadosPorLinha(orderId: number) {
+  return prismaTest.$queryRawUnsafe<{ id_order_product: number; A: number }[]>(
+    `SELECT op."id" AS id_order_product, j."A"
+       FROM "Order_Product" op
+       JOIN "_ComplementToOrder_Product" j ON j."B" = op."id"
+      WHERE op."id_order" = $1
+      ORDER BY op."id", j."A"`,
     orderId
   );
 }
@@ -348,6 +400,96 @@ describe("a venda de balcao grava a opcao nas DUAS tabelas", () => {
     );
     expect(porInsumo.get(pao.id)).toBe("-200");
     expect(porInsumo.get(creme.id)).toBe("-40");
+  });
+
+  /**
+   * CADA OPCAO NA SUA LINHA — a venda de duas linhas.
+   *
+   * Todo o resto deste arquivo vende UMA linha com UMA opcao distinta. Com
+   * uma linha so, "pendurar na linha certa" e "pendurar em qualquer linha"
+   * sao a mesma coisa, e gravar so a primeira opcao da linha e indistinguivel
+   * de gravar todas. Este teste existe para separar esses casos — e e por
+   * causa deles que as linhas da venda nascem uma a uma dentro da transacao,
+   * em vez de virem de um `create` aninhado cujo resultado nao da para mapear
+   * de volta quando o mesmo produto aparece duas vezes.
+   *
+   * As DUAS linhas sao do MESMO produto, de proposito: so a quantidade as
+   * distingue. Se as opcoes da segunda vierem penduradas na primeira, a
+   * comanda manda a cozinha montar os dois lanches errados — e a suite fica
+   * verde se ninguem amarrar opcao a linha.
+   */
+  it("venda de duas linhas: cada opcao fica pendurada na SUA linha", async () => {
+    const { tenant, pix, lanche, opcao, opcaoGratis, opcaoBarbecue } =
+      await cenario();
+
+    const res = await vender(tenant.slug, {
+      formaPagamentoId: pix.id,
+      itens: [
+        // Linha 1: DUAS opcoes distintas, uma delas 2x, e o produto 2x.
+        {
+          productId: lanche.id,
+          quantidade: 2,
+          complementIds: [opcao.id, opcao.id, opcaoGratis.id],
+        },
+        // Linha 2: o mesmo produto, OUTRA opcao, outra quantidade.
+        { productId: lanche.id, quantidade: 1, complementIds: [opcaoBarbecue.id] },
+      ],
+    });
+
+    expect(res.statusCode).toBe(201);
+    // (20,00 + 2 x 2,50 + 0,00) x 2 + (20,00 + 1,50) = 50,00 + 21,50
+    expect(res.body.total).toBe("71.50");
+
+    const linhas = await prismaTest.order_Product.findMany({
+      where: { id_order: res.body.id },
+      orderBy: { id: "asc" },
+    });
+    expect(linhas).toHaveLength(2);
+    const linha1 = linhas.find((l) => l.quantidade === 2)!;
+    const linha2 = linhas.find((l) => l.quantidade === 1)!;
+    expect(linha1).toBeDefined();
+    expect(linha2).toBeDefined();
+    expect(linha1.id).not.toBe(linha2.id);
+
+    const novas = await opcoesPorLinha(res.body.id);
+    const porOpcao = (a: { opcao: number }, b: { opcao: number }) => a.opcao - b.opcao;
+    const novasDe = (idLinha: number) =>
+      novas
+        .filter((n) => n.id_order_product === idLinha)
+        .map((n) => ({
+          opcao: n.id_complement,
+          quantidade: n.quantidade,
+          preco: n.preco_unitario,
+        }))
+        .sort(porOpcao);
+
+    // LINHA 1 tem as DUAS dela, cada uma com a sua quantidade e o seu preco
+    // congelado — e NAO tem a opcao da linha 2.
+    expect(novasDe(linha1.id)).toEqual(
+      [
+        { opcao: opcao.id, quantidade: 2, preco: 2.5 },
+        { opcao: opcaoGratis.id, quantidade: 1, preco: 0 },
+      ].sort(porOpcao)
+    );
+    // LINHA 2 tem a dela. Esta e a asercao que morre se o `INSERT` usar
+    // sempre o id da primeira linha: a segunda fica sem opcao nenhuma.
+    expect(novasDe(linha2.id)).toEqual([
+      { opcao: opcaoBarbecue.id, quantidade: 1, preco: 1.5 },
+    ]);
+
+    // A SOMBRA LEGADA tambem e por linha — um par por opcao distinta DAQUELA
+    // linha. E o que a 2a via do balcao e a comanda ainda leem hoje.
+    const legados = await legadosPorLinha(res.body.id);
+    const legadosDe = (idLinha: number) =>
+      legados
+        .filter((l) => l.id_order_product === idLinha)
+        .map((l) => l.A)
+        .sort((a, b) => a - b);
+
+    expect(legadosDe(linha1.id)).toEqual(
+      [opcao.id, opcaoGratis.id].sort((a, b) => a - b)
+    );
+    expect(legadosDe(linha2.id)).toEqual([opcaoBarbecue.id]);
   });
 
   it("nada e gravado nas duas tabelas quando a validacao falha", async () => {
