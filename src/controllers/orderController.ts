@@ -762,8 +762,10 @@ export const createOrder = async (req: Request, res: Response) => {
           });
 
           for (const opcao of linha.opcoes) {
-            // `quantidade` e a da OPCAO, nao a do produto: os dois campos tem
-            // o mesmo nome e o mesmo tipo, a um nivel de distancia. E o
+            // `quantidade` e a da OPCAO, nao a do produto, e e POR UNIDADE
+            // DO PRODUTO — nao o total da linha (2 pizzas x 2 bacons grava 2
+            // e 2, que sao quatro bacons). Os dois campos tem o mesmo nome e
+            // o mesmo tipo, a um nivel de distancia. E o
             // `@default(1)` do schema torna a coluna opcional no create, o que
             // faz um escritor distraido gravar 1 em silencio — que e o bug que
             // esta feature existe para consertar.

@@ -31,6 +31,7 @@ import { diaDoCaixa } from "../services/financeiro/periodo";
 let falharNoEstoque = false;
 let vezesNoEstoque = 0;
 let opcoesVistasDentroDaTransacao: number | null = null;
+let legadasVistasDentroDaTransacao: number | null = null;
 vi.mock("../services/estoque/aplicarMovimentos", async (importOriginal) => {
   const real = await importOriginal<
     typeof import("../services/estoque/aplicarMovimentos")
@@ -50,6 +51,18 @@ vi.mock("../services/estoque/aplicarMovimentos", async (importOriginal) => {
           orderId
         );
         opcoesVistasDentroDaTransacao = linhas[0].n;
+        // A SOMBRA LEGADA tambem tem de estar visivel aqui dentro. Sem esta
+        // segunda contagem, quem trocasse o `connect` do create por um
+        // `update` depois do commit passaria no teste: a tabela acaba vazia
+        // de qualquer jeito quando a transacao explode.
+        const legadas = await tx.$queryRawUnsafe(
+          `SELECT COUNT(*)::int AS n
+             FROM "_ComplementToOrder_Product" j
+             JOIN "Order_Product" op ON op."id" = j."B"
+            WHERE op."id_order" = $1`,
+          orderId
+        );
+        legadasVistasDentroDaTransacao = legadas[0].n;
         throw new Error("falha proposital depois do insert");
       }
       return (real.aplicarMovimentos as any)(...args);
@@ -315,6 +328,7 @@ describe("createOrder grava a opção nas DUAS tabelas", () => {
     // satisfaz todas as outras deste teste, porque a transação explode antes
     // de ele rodar e as tabelas ficam vazias do mesmo jeito.
     expect(opcoesVistasDentroDaTransacao).toBe(1);
+    expect(legadasVistasDentroDaTransacao).toBe(1);
     expect(await prismaTest.order.count({ where: { id_tenant: tenant.id } })).toBe(
       antes
     );
