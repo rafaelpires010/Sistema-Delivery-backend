@@ -449,3 +449,27 @@ grep -n "<o texto novo>" <arquivo>   # tem de achar
 ```
 
 Verde sem essa conferencia nao e evidencia de nada.
+
+### O enfeite nunca pode impedir o essencial (pos-commit)
+
+Depois que o pedido ja esta gravado, tudo o que vem depois e enfeite: enriquecer
+a resposta, logar, diagnosticar. **Nada disso pode virar erro para o cliente** —
+um 500 ali faz o cliente repetir e **duplicar o pedido**, com segunda baixa de
+estoque.
+
+Mas envolver o bloco inteiro num `try/catch` **nao basta, e pode piorar.**
+Aconteceu nesta sessao: o `fetchSockets()` (que so alimenta um `console.log`)
+rodava **antes** do `emit("new_order")`. Com o `catch` em volta dos dois, uma
+falha no diagnostico engolia o erro **e o `emit` nunca acontecia**: o pedido
+gravava, o cliente recebia 201, e **a tela da cozinha nao mostrava nada**.
+Trocou-se um erro visivel por um invisivel, que e pior.
+
+**A ordem certa:**
+
+1. o que o produto precisa (o `emit`), primeiro;
+2. o diagnostico e o log, depois, cada um protegido;
+3. a resposta ao cliente, que nunca depende de 1 nem de 2.
+
+E **teste que o essencial aconteceu** mesmo com o enfeite falhando. Um teste que
+declara o espiao e nunca o confere deixa passar a remocao da linha inteira —
+medido: apagar o `emit` passava com a suite verde.
