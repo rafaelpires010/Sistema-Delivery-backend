@@ -815,7 +815,20 @@ export const createOrder = async (req: Request, res: Response) => {
 
     // As opcoes saem da tabela nova, com quantidade. Depois do commit: dentro
     // da transacao o cliente global nao enxerga o que ela acabou de gravar.
-    const [order] = await comQuantidadeNasOpcoes([criadoNaTransacao]);
+    //
+    // NUNCA LANCA. O pedido e o estoque ja foram gravados: um erro aqui viraria
+    // 500 para o cliente, que tentaria de novo e criaria um pedido duplicado
+    // com segunda baixa de estoque. Se a leitura falhar, responde com o dado
+    // legado que ja esta em maos (as opcoes, sem a quantidade).
+    let order: typeof criadoNaTransacao = criadoNaTransacao;
+    try {
+      [order] = await comQuantidadeNasOpcoes([criadoNaTransacao]);
+    } catch (erroDeLeitura) {
+      console.error(
+        `Pedido ${criadoNaTransacao.id} gravado; falha ao ler as opcoes com quantidade para a resposta:`,
+        erroDeLeitura
+      );
+    }
 
     // Socket depois do commit: emitir dentro da transação faria um
     // rollback deixar um pedido fantasma na tela da cozinha — o impresso

@@ -4,6 +4,8 @@ import {
   getAllOrders,
   getOrderById,
   getGuestOrderByToken,
+  getAllOrdersByUserAndTenant,
+  updateOrderStatus,
 } from "./orderController";
 
 /**
@@ -34,7 +36,7 @@ function mockRes() {
   return res;
 }
 
-async function cenario() {
+async function cenario(comDono = false) {
   const slug = `leitura-opcoes-${Date.now()}`;
   const tenant = await prismaTest.tenant.create({
     data: { slug, nome: "T", main_color: "#000", OnClose: false },
@@ -72,6 +74,11 @@ async function cenario() {
   });
 
   const guestToken = `g-${slug}`;
+  const dono = comDono
+    ? await prismaTest.user.create({
+        data: { nome: "U", telefone: "1", email: `${slug}@x.com`, senha: "x" },
+      })
+    : null;
   const ordem = await prismaTest.order.create({
     data: {
       id_tenant: tenant.id,
@@ -86,6 +93,7 @@ async function cenario() {
       is_retirada: true,
       guestToken,
       guestTokenExpiry: new Date(Date.now() + 3600_000),
+      id_user: dono?.id ?? null,
     },
   });
   const linha = (quantidade: number, legado: number[]) =>
@@ -117,7 +125,7 @@ async function cenario() {
   }
   // Linha 2: so na legada (codigo antigo).
   const l2 = await linha(1, [opBacon.id]);
-  return { tenant, ordem, l1, l2, guestToken, opCremosinho, opCheddar, opBacon };
+  return { tenant, ordem, dono, l1, l2, guestToken, opCremosinho, opCheddar, opBacon };
 }
 
 function resumo(order: any) {
@@ -181,5 +189,40 @@ describe("os leitores de pedido trazem a quantidade da opção", () => {
     await getGuestOrderByToken({ query: { token: c.guestToken } } as any, res);
     expect(res.statusCode).toBe(200);
     expect(resumo(res.body)).toEqual(ESPERADO);
+  });
+
+  it("'meus pedidos' do cliente logado", async () => {
+    const c = await cenario(true);
+    const res = mockRes();
+    await getAllOrdersByUserAndTenant(
+      { params: { tenantSlug: c.tenant.slug }, user: { id: c.dono!.id } } as any,
+      res
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(resumo(res.body[0])).toEqual(ESPERADO);
+  });
+
+  it("o order_updated do socket leva as opções com quantidade", async () => {
+    const c = await cenario();
+    const emitidos: { sala: string; evento: string; payload: any }[] = [];
+    const io = {
+      to: (sala: string) => ({
+        emit: (evento: string, payload: any) => emitidos.push({ sala, evento, payload }),
+      }),
+    };
+    const res = mockRes();
+    await updateOrderStatus(
+      {
+        params: { tenantSlug: c.tenant.slug, orderId: String(c.ordem.id) },
+        body: { status: "preparing" },
+        app: { get: () => io },
+      } as any,
+      res
+    );
+    expect(res.statusCode).toBe(200);
+    const evento = emitidos.find((e) => e.evento === "order_updated");
+    expect(evento).toBeDefined();
+    expect(resumo(evento!.payload)).toEqual(ESPERADO);
   });
 });

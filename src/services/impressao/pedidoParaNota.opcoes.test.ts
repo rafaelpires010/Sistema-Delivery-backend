@@ -198,7 +198,10 @@ describe("a comanda lê a quantidade da opção", () => {
     expect(nota!.itens[0].opcoes).toEqual([
       { nome: "Bacon", quantidade: 6, preco: "6.00" },
     ]);
-    expect(textoDaNota(nota!)).toContain("+ 6x Bacon");
+    // A LINHA IMPRESSA, nao so o objeto: 6 bacons a 6,00 sao 36,00. Sem o
+    // `* quantidade` na hora de imprimir, a linha sairia com 6,00.
+    const linha = textoDaNota(nota!).split("\n").find((l) => l.includes("+ 6x Bacon"));
+    expect(linha).toMatch(/^ {2}\+ 6x Bacon\s+R\$ 36,00$/);
   });
 
   it("pedido só na junção legada (código antigo, janela de deploy) imprime as opções, 1 por unidade", async () => {
@@ -296,5 +299,35 @@ describe("a comanda lê a quantidade da opção", () => {
     expect(nota!.itens[0].opcoes[0]).toEqual({ nome: "Cheddar", quantidade: 2, preco: "1.50" });
     // Zero congelado ("ja paga no combo") sobrevive; Bacon custa 6 hoje.
     expect(nota!.itens[1].opcoes[0]).toEqual({ nome: "Bacon", quantidade: 1, preco: "0.00" });
+  });
+
+  it("legada: o zero do combo sobrevive ao fallback (Coca de 8,00 com precoNoGrupo 0 imprime 0,00)", async () => {
+    const l = await loja();
+    const coca = await prismaTest.product.create({
+      data: {
+        id_tenant: l.tenant.id,
+        id_category: (await prismaTest.category.findFirstOrThrow({ where: { id_tenant: l.tenant.id } })).id,
+        nome: "Coca",
+        preco: 8,
+        isComplement: true,
+      },
+    });
+    const opCoca = await l.opcao(coca, 0);
+    // Uma segunda opcao legada herdando o preco do produto, para o `??` nao
+    // ser lido como "sempre o preco do produto" nem como "sempre zero".
+    const id = await pedido(l, [
+      {
+        produto: l.lanche,
+        quantidade: 1,
+        legado: [opCoca.id, l.opCheddar.id],
+        novas: [],
+      },
+    ]);
+
+    const nota = await carregarPedidoParaNota(l.tenant.id, id);
+
+    const porNome = Object.fromEntries(nota!.itens[0].opcoes.map((o) => [o.nome, o.preco]));
+    expect(porNome).toEqual({ Coca: "0.00", Cheddar: "4.00" });
+    expect(textoDaNota(nota!)).toMatch(/\+ Coca\s+R\$ 0,00/);
   });
 });

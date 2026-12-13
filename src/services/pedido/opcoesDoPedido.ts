@@ -31,6 +31,15 @@ type Registro = {
 };
 
 /**
+ * Quantos ids por consulta. `Prisma.join` gera UM PARAMETRO POR ID, e o
+ * Postgres tem teto de parametros por consulta (medido: 30000 passa, 40000
+ * lanca). `getAllOrders` nao tem limite de linhas, entao uma loja grande
+ * derrubaria a listagem do painel com 500. O `include` do Prisma fatiava
+ * sozinho; a consulta crua nao. 5000 deixa folga enorme sobre o teto.
+ */
+export const TAMANHO_DO_LOTE = 5000;
+
+/**
  * As opcoes da tabela NOVA de cada linha de pedido, por id da linha.
  *
  * Linha sem registro na tabela nova NAO aparece no mapa — e isso NAO quer
@@ -41,9 +50,10 @@ export async function opcoesPorLinha(
   idsDeLinha: number[]
 ): Promise<Map<number, OpcaoLida[]>> {
   const porLinha = new Map<number, OpcaoLida[]>();
-  if (idsDeLinha.length === 0) return porLinha;
 
-  const registros = await prisma.$queryRaw<Registro[]>(Prisma.sql`
+  for (let i = 0; i < idsDeLinha.length; i += TAMANHO_DO_LOTE) {
+    const lote = idsDeLinha.slice(i, i + TAMANHO_DO_LOTE);
+    const registros = await prisma.$queryRaw<Registro[]>(Prisma.sql`
     SELECT opc."id_order_product",
            opc."id_complement",
            p."nome",
@@ -52,19 +62,20 @@ export async function opcoesPorLinha(
       FROM "Order_Product_Complement" opc
       JOIN "Complement" c ON c."id" = opc."id_complement"
       JOIN "Product" p ON p."id" = c."productId"
-     WHERE opc."id_order_product" IN (${Prisma.join(idsDeLinha)})
+     WHERE opc."id_order_product" IN (${Prisma.join(lote)})
      ORDER BY opc."id"
   `);
 
-  for (const r of registros) {
-    const lista = porLinha.get(r.id_order_product) ?? [];
-    lista.push({
-      id_complement: r.id_complement,
-      nome: r.nome,
-      quantidade: Number(r.quantidade),
-      preco_unitario: Number(r.preco_unitario),
-    });
-    porLinha.set(r.id_order_product, lista);
+    for (const r of registros) {
+      const lista = porLinha.get(r.id_order_product) ?? [];
+      lista.push({
+        id_complement: r.id_complement,
+        nome: r.nome,
+        quantidade: Number(r.quantidade),
+        preco_unitario: Number(r.preco_unitario),
+      });
+      porLinha.set(r.id_order_product, lista);
+    }
   }
   return porLinha;
 }
