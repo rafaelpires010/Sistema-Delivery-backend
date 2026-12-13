@@ -833,32 +833,43 @@ export const createOrder = async (req: Request, res: Response) => {
     // Socket depois do commit: emitir dentro da transação faria um
     // rollback deixar um pedido fantasma na tela da cozinha — o impresso
     // sairia, mas o pedido nunca teria existido no banco.
-    const io = req.app.get("socketio");
-    if (io) {
-      const roomName = `tenant-${tenant.id}`;
-      // Padroniza o campo user para sempre trazer os dados do cliente
-      const { order_user, ...orderToSend } = {
-        ...order,
-        user: order.user || order.order_user || null,
-      };
-      console.log("📡 Emitindo evento new_order para sala:", roomName);
-      console.log(
-        "📦 Dados do pedido (enviados no websocket):",
-        JSON.stringify(orderToSend, null, 2)
+    // NADA que rode depois do commit pode virar erro para o cliente: o pedido
+    // e o estoque ja foram gravados, e um 500 aqui faria o cliente repetir e
+    // duplicar. Mesmo padrao do `order_updated` em `updateOrderStatus`. Um
+    // adapter de socket fora do ar (`fetchSockets` rejeita) e o caso classico.
+    try {
+      const io = req.app.get("socketio");
+      if (io) {
+        const roomName = `tenant-${tenant.id}`;
+        // Padroniza o campo user para sempre trazer os dados do cliente
+        const { order_user, ...orderToSend } = {
+          ...order,
+          user: order.user || order.order_user || null,
+        };
+        console.log("📡 Emitindo evento new_order para sala:", roomName);
+        console.log(
+          "📦 Dados do pedido (enviados no websocket):",
+          JSON.stringify(orderToSend, null, 2)
+        );
+
+        // Verificar se há sockets na sala
+        const socketsInRoom = await io.in(roomName).fetchSockets();
+        console.log(
+          `👥 Número de sockets na sala ${roomName}:`,
+          socketsInRoom.length
+        );
+
+        io.to(roomName).emit("new_order", orderToSend);
+
+        console.log("✅ Evento new_order emitido com sucesso");
+      } else {
+        console.log("❌ Socket.IO não configurado, pulando emissão de evento.");
+      }
+    } catch (erroDoSocket) {
+      console.error(
+        `Pedido ${criadoNaTransacao.id} gravado; falha ao emitir new_order:`,
+        erroDoSocket
       );
-
-      // Verificar se há sockets na sala
-      const socketsInRoom = await io.in(roomName).fetchSockets();
-      console.log(
-        `👥 Número de sockets na sala ${roomName}:`,
-        socketsInRoom.length
-      );
-
-      io.to(roomName).emit("new_order", orderToSend);
-
-      console.log("✅ Evento new_order emitido com sucesso");
-    } else {
-      console.log("❌ Socket.IO não configurado, pulando emissão de evento.");
     }
 
     if (!user) {

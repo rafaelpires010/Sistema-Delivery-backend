@@ -73,7 +73,7 @@ async function montar() {
   return { tenant, lanche, opCremosinho, opCheddar, forma };
 }
 
-async function pedir(c: Awaited<ReturnType<typeof montar>>) {
+async function pedir(c: Awaited<ReturnType<typeof montar>>, io: any = null) {
   const res = mockRes();
   await createOrder(
     {
@@ -100,7 +100,7 @@ async function pedir(c: Awaited<ReturnType<typeof montar>>) {
         ],
       },
       headers: {},
-      app: { get: () => null },
+      app: { get: () => io },
     } as any,
     res
   );
@@ -137,5 +137,30 @@ describe("createOrder: a leitura das opções depois do commit", () => {
     ).toBe(1);
     // Cai no dado legado que ja estava em maos: as opcoes continuam la.
     expect(res.body.products[0].complements).toHaveLength(2);
+    // E e MESMO o dado legado: sem `quantidade`. Se a resposta viesse da
+    // leitura nova, o campo estaria la.
+    for (const comp of res.body.products[0].complements) {
+      expect(comp.quantidade).toBeUndefined();
+    }
+  });
+
+  it("se o socket falhar depois do commit (adapter fora do ar), responde 201 e nao duplica", async () => {
+    const c = await montar();
+    const emitidos: string[] = [];
+    const io = {
+      in: () => ({
+        fetchSockets: async () => {
+          throw new Error("adapter redis fora do ar");
+        },
+      }),
+      to: () => ({ emit: (e: string) => emitidos.push(e) }),
+    };
+    const res = await pedir(c, io);
+
+    expect(res.statusCode).toBe(201);
+    expect(res.body.id).toBeTypeOf("number");
+    expect(
+      await prismaTest.order.count({ where: { id_tenant: c.tenant.id } })
+    ).toBe(1);
   });
 });
