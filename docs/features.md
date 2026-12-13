@@ -428,3 +428,24 @@ nao commitada. Fez backup + `cmp` e avisou. Estava certo.
   de API; fazer antes que o painel passe a ler esse campo.
 - **O `catch` da leitura pos-commit so faz `console.error`.** A falha e
   silenciosa em producao: a comanda sai sem quantidade e ninguem e avisado.
+
+### A armadilha central de medir mutacao: a mutacao que NAO aplicou
+
+Uma mutacao que **falhou em aplicar** produz exatamente o mesmo resultado que
+uma mutacao que **sobreviveu**: a suite verde. As duas conclusoes sao opostas e
+o observador nao tem como distinguir sem conferir.
+
+Aconteceu nesta sessao: um `sed` para trocar `i += TAM` por `i += TAM - 1` nao
+casou, porque o `for` nao tinha `;` logo depois da expressao. Seis testes verdes
+pareciam dizer "o teste nao discrimina" — e a conclusao certa era "o arquivo
+nunca foi alterado". Refeito com o padrao certo, a mutacao morre.
+
+**Antes de concluir qualquer coisa de uma suite verde sob mutacao, prove que a
+mutacao entrou:**
+
+```
+git diff --stat <arquivo>        # tem de mostrar a linha alterada
+grep -n "<o texto novo>" <arquivo>   # tem de achar
+```
+
+Verde sem essa conferencia nao e evidencia de nada.
