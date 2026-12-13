@@ -196,52 +196,71 @@ Nenhuma linha = nada a fazer.
 
 ---
 
-## 6. Grupos sem teto, que o painel estraga ao salvar
+## 6. Grupos que o painel descreve ou trata errado
 
-**Esta nao e sobre o deploy. E um defeito que ja existe hoje**, descoberto ao
-escrever a Task 12, e que esta consulta diz se te afeta de verdade ou se e so
+**Esta nao e sobre o deploy.** Sao defeitos que **ja existem hoje**, achados ao
+escrever a Task 12. Esta consulta diz se te afetam de verdade ou se sao so
 teoria.
 
-### O defeito, conferido no codigo
+Todos tem a mesma raiz: o painel e o servidor discordam sobre o que certos
+valores de `max_escolha` significam. **Nenhum deles pode ser criado pelo proprio
+formulario** — ele exige maximo inteiro >= 1, e forca maximo >= 2 ao escolher
+repeticao. So chegam por importacao, pela API, ou de cadastro antigo. Por isso a
+pergunta "isso me afeta?" e empirica, e so o banco responde.
 
-O servidor trata `max_escolha` nulo, zero ou negativo como **SEM TETO**
-(`validarEscolhas.ts:123`). O painel discorda, em dois pontos, e os dois sao
-alcancaveis clicando:
+### Os tres defeitos, conferidos no codigo
 
-1. **Maximo nulo: o grupo vira "no maximo 1" ao salvar, em silencio.**
-   `Complements.tsx:840` inicializa o campo com `String(grupo?.max_escolha ?? 1)`.
-   Abrir um grupo sem teto para **qualquer** coisa — mudar o nome, marcar
-   destaque, acrescentar uma opcao — e clicar em Salvar grava `max_escolha: 1`.
-   O grupo passa a aceitar uma unidade so. Sem aviso, sem confirmacao.
-2. **Maximo zero: o botao Salvar fica morto, sem explicar.**
-   `numerosValidos` (`:874`) exige `max >= 1`. Com maximo zero o botao nunca
-   habilita, e a tela nao diz por que.
+**A. Maximo nulo: o grupo vira "no maximo 1" ao salvar, em silencio.**
+`Complements.tsx:830` inicializa o campo com `String(grupo?.max_escolha ?? 1)`.
+Abrir um grupo sem teto para **qualquer** coisa — mudar o nome, marcar
+destaque, acrescentar uma opcao — e clicar em Salvar grava `max_escolha: 1`.
+O grupo passa a aceitar **uma unidade**. Sem aviso, sem confirmacao. A coluna
+da tabela dizia "sem limite" e passa a dizer "no maximo 1".
 
-E tambem **mostra o tipo errado**: `tipoDoGrupo` le `max ?? 1` e rotula um
-grupo sem teto como "Escolher uma".
+**B. Maximo zero ou negativo: o botao Salvar fica morto e mudo.**
+O grupo abre como tipo "Escolher uma", o que **esconde o campo Maximo** — e com
+ele some a frase que explicaria o problema. `numerosValidos` exige inteiro >= 1,
+entao Salvar nunca habilita, e a tela nao diz por que. O lojista edita o nome,
+clica, e nada acontece.
+
+**C. Maximo 1 com repeticao > 1: o resumo promete o que o servidor nao da.**
+A frase-resumo sai como "ate 1 no total, podendo levar ate 2 vezes a mesma".
+O lojista le "pode levar 2". O servidor aplica os dois limites, e o mais
+apertado vence: **uma unidade**. Mentira na direcao permissiva, que e a
+perigosa — e e exatamente o tipo de leitura que originou este plano.
 
 ### A consulta
 
 ```sql
-SELECT c.id AS grupo_id, COALESCE(c.titulo, c.nome) AS grupo,
-       t.slug AS loja,
-       c.min_escolha, c.max_escolha, c.max_por_opcao, c.ativo
+SELECT t.slug AS loja, c.id, COALESCE(c.titulo, c.nome) AS grupo,
+       c.min_escolha, c.max_escolha, c.max_por_opcao, c.ativo,
+       CASE
+         WHEN c.max_escolha IS NULL
+           THEN 'A: vira maximo 1 no proximo Salvar, em silencio'
+         WHEN c.max_escolha <= 0
+           THEN 'B: nao da para salvar, e a tela nao explica'
+         ELSE 'C: o resumo promete repeticao que o servidor nao da'
+       END AS defeito
 FROM "Complements" c
 JOIN "Tenant" t ON t.id = c.id_tenant
-WHERE c.max_escolha IS NULL OR c.max_escolha <= 0
-ORDER BY t.slug, c.id;
+WHERE c.max_escolha IS NULL
+   OR c.max_escolha <= 0
+   OR (c.max_escolha = 1 AND COALESCE(c.max_por_opcao, 1) > 1)
+ORDER BY t.slug, defeito, c.id;
 ```
 
-Roda em **todas** as lojas de proposito: o defeito e da plataforma.
+Roda em **todas** as lojas de proposito: o defeito e da plataforma, nao de uma
+loja.
 
 **Como ler:**
 
-- **Nenhuma linha** — e so teoria. O formulario exige maximo >= 1, entao grupo
-  criado pelo painel nunca cai nisso. Fica no backlog, sem pressa.
-- **Alguma linha** — cada uma e um grupo que o proximo Salvar estraga (maximo
-  nulo) ou que ja nao da para salvar (maximo zero). Me avise **antes** do
-  deploy: nao e causado por esta branch, mas e barato consertar junto, e o
-  lojista pode estragar a configuracao sozinho enquanto isso.
+- **Nenhuma linha** — e so teoria. Nenhum grupo real cai nisso, e o formulario
+  nao consegue criar nenhum. Vai para o backlog, sem pressa.
+- **Alguma linha** — me avise **antes** do deploy. Nao e causado por esta
+  branch, e nada piora com ela. Mas o `A` em especial significa que o lojista
+  pode estragar a propria configuracao num clique comum, sem perceber, e isso
+  nao depende de deploy nenhum para acontecer.
 
-**Nao conserte pelo banco** sem decidir o que o grupo deveria ser. Maximo nulo
-pode ser "sem teto" de propósito ou lixo de importacao — sao coisas diferentes.
+**Nao conserte pelo banco** sem decidir o que cada grupo deveria ser. Maximo
+nulo pode ser "sem teto" de proposito ou lixo de importacao — sao coisas
+diferentes, e so quem conhece o cardapio sabe qual e qual.
