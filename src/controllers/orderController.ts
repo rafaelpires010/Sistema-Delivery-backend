@@ -1055,10 +1055,13 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     }
 
     // Depois do commit, pelo mesmo motivo do socket: so da para avisar o
-    // iFood de algo que ja e verdade no nosso banco. notificarIfood nao
-    // lanca — falha de rede com o iFood nao pode desfazer a acao que o
-    // operador acabou de tomar no painel. Pedido de outra origem sai sem
-    // fazer nada.
+    // iFood de algo que ja e verdade no nosso banco. Pedido de outra origem
+    // sai sem fazer nada.
+    // ATENCAO: notificarIfood PODE lancar (o `findUnique` dele fica fora do
+    // `try` de la, e o banco pode falhar logo depois do commit do status).
+    // Por isso a chamada e protegida AQUI: a mudanca ja aconteceu, e um 500
+    // faria o operador achar que falhou e repetir a acao. Falha de rede com
+    // o iFood tambem nao desfaz o que o operador acabou de fazer.
     // O motivo vem do corpo porque so o operador sabe por que esta
     // cancelando, e o iFood penaliza a loja por motivo errado. Quando
     // nao vem, notificarIfood recusa o envio e registra - o cancelamento
@@ -1066,7 +1069,14 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     const cancelamento = cancellationCode
       ? { codigo: String(cancellationCode), descricao: cancellationDescription ? String(cancellationDescription) : undefined }
       : undefined;
-    await notificarIfood(prisma, Number(orderId), cancelamento);
+    try {
+      await notificarIfood(prisma, Number(orderId), cancelamento);
+    } catch (erroDoIfood) {
+      console.error(
+        `Pedido ${orderId}: status atualizado, mas a notificacao ao iFood falhou:`,
+        erroDoIfood
+      );
+    }
 
     res.status(200).json(updatedOrder);
   } catch (error) {

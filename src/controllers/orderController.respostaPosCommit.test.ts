@@ -23,6 +23,43 @@ vi.mock("../services/pedido/opcoesDoPedido", async (importOriginal) => {
   };
 });
 
+let ifoodLanca = false;
+vi.mock("../services/ifood/notificarIfood", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../services/ifood/notificarIfood")>();
+  return {
+    ...real,
+    notificarIfood: async (...args: any[]) => {
+      if (ifoodLanca) throw new Error("banco instavel dentro do notificarIfood");
+      return (real.notificarIfood as any)(...args);
+    },
+  };
+});
+
+type Emitido = { sala: string; evento: string; payload: any };
+
+/** Um socket falso que guarda SALA, evento e payload — a sala e o isolamento entre lojas. */
+function ioFalso(fetchSocketsLanca = false) {
+  const emitidos: Emitido[] = [];
+  const io = {
+    in: () => ({
+      fetchSockets: async () => {
+        if (fetchSocketsLanca) throw new Error("adapter redis fora do ar");
+        return [];
+      },
+    }),
+    to: (sala: string) => ({
+      emit: (evento: string, payload: any) => emitidos.push({ sala, evento, payload }),
+    }),
+  };
+  return { io, emitidos };
+}
+
+/** `nome -> quantidade` das opcoes da primeira linha do payload. */
+const opcoesDoPayload = (payload: any) =>
+  Object.fromEntries(
+    payload.products[0].complements.map((x: any) => [x.product.nome, x.quantidade])
+  );
+
 function mockRes() {
   const res: any = {};
   res.status = (code: number) => {
@@ -110,6 +147,7 @@ async function pedir(c: Awaited<ReturnType<typeof montar>>, io: any = null) {
 describe("createOrder: a leitura das opções depois do commit", () => {
   beforeEach(() => {
     lerFalha = false;
+    ifoodLanca = false;
   });
 
   it("a resposta traz uma entrada por opção com a quantidade", async () => {
@@ -146,15 +184,7 @@ describe("createOrder: a leitura das opções depois do commit", () => {
 
   it("se o socket falhar depois do commit (adapter fora do ar), responde 201 e nao duplica", async () => {
     const c = await montar();
-    const emitidos: { evento: string; id: number }[] = [];
-    const io = {
-      in: () => ({
-        fetchSockets: async () => {
-          throw new Error("adapter redis fora do ar");
-        },
-      }),
-      to: () => ({ emit: (e: string, p: any) => emitidos.push({ evento: e, id: p.id }) }),
-    };
+    const { io, emitidos } = ioFalso(true);
     const res = await pedir(c, io);
 
     expect(res.statusCode).toBe(201);
@@ -162,10 +192,27 @@ describe("createOrder: a leitura das opções depois do commit", () => {
     // O DIAGNOSTICO (`fetchSockets`) NUNCA IMPEDE O ESSENCIAL: a tela da
     // cozinha tem de receber o pedido mesmo com o contador de sockets fora
     // do ar. Sem isto, o cliente recebe 201 e ninguem prepara o pedido.
-    expect(emitidos).toEqual([{ evento: "new_order", id: res.body.id }]);
+    expect(emitidos).toHaveLength(1);
+    expect(emitidos[0].evento).toBe("new_order");
+    expect(emitidos[0].payload.id).toBe(res.body.id);
     expect(
       await prismaTest.order.count({ where: { id_tenant: c.tenant.id } })
     ).toBe(1);
+  });
+
+  it("new_order: vai para a sala DESTA loja e leva a comanda (itens e opcoes com quantidade)", async () => {
+    const c = await montar();
+    const { io, emitidos } = ioFalso();
+    const res = await pedir(c, io);
+
+    expect(emitidos).toHaveLength(1);
+    // Sala errada seria o pedido de uma loja na cozinha de outra.
+    expect(emitidos[0].sala).toBe(`tenant-${c.tenant.id}`);
+    // Um payload so com o id mandaria a cozinha montar uma comanda vazia.
+    expect(emitidos[0].payload.products).toHaveLength(1);
+    expect(emitidos[0].payload.products[0].nome_produto).toBe("X-Tudo");
+    expect(opcoesDoPayload(emitidos[0].payload)).toEqual({ Cremosinho: 2, Cheddar: 1 });
+    expect(emitidos[0].payload.id).toBe(res.body.id);
   });
 
   it("updateOrderStatus: se a leitura das opcoes falhar, o order_updated sai mesmo assim", async () => {
@@ -174,10 +221,7 @@ describe("createOrder: a leitura das opções depois do commit", () => {
     expect(criado.statusCode).toBe(201);
 
     lerFalha = true;
-    const emitidos: { evento: string; id: number }[] = [];
-    const io = {
-      to: () => ({ emit: (e: string, p: any) => emitidos.push({ evento: e, id: p.id }) }),
-    };
+    const { io, emitidos } = ioFalso();
     const res = mockRes();
     await updateOrderStatus(
       {
@@ -189,6 +233,33 @@ describe("createOrder: a leitura das opções depois do commit", () => {
     );
 
     expect(res.statusCode).toBe(200);
-    expect(emitidos).toEqual([{ evento: "order_updated", id: criado.body.id }]);
+    expect(emitidos).toHaveLength(1);
+    expect(emitidos[0].evento).toBe("order_updated");
+    expect(emitidos[0].sala).toBe(`tenant-${c.tenant.id}`);
+    expect(emitidos[0].payload.id).toBe(criado.body.id);
+    // Com a leitura falhando o payload e o legado, mas a comanda esta la.
+    expect(emitidos[0].payload.products[0].complements).toHaveLength(2);
+  });
+
+  it("updateOrderStatus: se o notificarIfood lancar depois do commit, responde 200 e o status ficou", async () => {
+    const c = await montar();
+    const criado = await pedir(c);
+    ifoodLanca = true;
+
+    const res = mockRes();
+    await updateOrderStatus(
+      {
+        params: { tenantSlug: c.tenant.slug, orderId: String(criado.body.id) },
+        body: { status: "preparing" },
+        app: { get: () => null },
+      } as any,
+      res
+    );
+
+    // O operador nao pode ver erro por uma notificacao que falhou depois de a
+    // mudanca ja ter acontecido: ele repetiria a acao.
+    expect(res.statusCode).toBe(200);
+    const salvo = await prismaTest.order.findUniqueOrThrow({ where: { id: criado.body.id } });
+    expect(salvo.status).toBe("preparing");
   });
 });

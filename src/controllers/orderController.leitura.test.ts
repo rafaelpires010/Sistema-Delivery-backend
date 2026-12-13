@@ -223,6 +223,7 @@ describe("os leitores de pedido trazem a quantidade da opção", () => {
     expect(res.statusCode).toBe(200);
     const evento = emitidos.find((e) => e.evento === "order_updated");
     expect(evento).toBeDefined();
+    expect(evento!.sala).toBe(`tenant-${c.tenant.id}`);
     expect(resumo(evento!.payload)).toEqual(ESPERADO);
   });
 });
