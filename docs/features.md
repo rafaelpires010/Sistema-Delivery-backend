@@ -473,3 +473,14 @@ Trocou-se um erro visivel por um invisivel, que e pior.
 E **teste que o essencial aconteceu** mesmo com o enfeite falhando. Um teste que
 declara o espiao e nunca o confere deixa passar a remocao da linha inteira —
 medido: apagar o `emit` passava com a suite verde.
+
+#### Corolario: `sed -i` neste repo reescreve o arquivo inteiro
+
+Windows, arquivos com CRLF: um `sed -i` para mutar **uma** linha fez o `diff`
+contra o backup listar o arquivo **inteiro** como diferente, porque o `sed`
+normalizou os fins de linha. O mesmo vale para a restauracao: `cmp` acusa
+diferenca que nao e a sua mutacao.
+
+Use python (ou o editor de arquivos) para mutar uma linha, e confira com
+`grep -c` antes e depois — a contagem muda de 1 para 0, ou de 0 para 1. E uma
+prova que nao depende de fim de linha.
