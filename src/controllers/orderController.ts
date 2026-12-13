@@ -847,21 +847,30 @@ export const createOrder = async (req: Request, res: Response) => {
           user: order.user || order.order_user || null,
         };
         console.log("📡 Emitindo evento new_order para sala:", roomName);
-        console.log(
-          "📦 Dados do pedido (enviados no websocket):",
-          JSON.stringify(orderToSend, null, 2)
-        );
-
-        // Verificar se há sockets na sala
-        const socketsInRoom = await io.in(roomName).fetchSockets();
-        console.log(
-          `👥 Número de sockets na sala ${roomName}:`,
-          socketsInRoom.length
-        );
-
+        // EMITE PRIMEIRO. O `new_order` e o comportamento do produto: e ele
+        // que acende a tela da cozinha. O log e o contador de sockets abaixo
+        // sao diagnostico, e diagnostico nunca pode impedir o essencial —
+        // se `fetchSockets` rejeitasse antes do emit, o cliente receberia 201
+        // e ninguem prepararia o pedido.
         io.to(roomName).emit("new_order", orderToSend);
-
         console.log("✅ Evento new_order emitido com sucesso");
+
+        try {
+          console.log(
+            "📦 Dados do pedido (enviados no websocket):",
+            JSON.stringify(orderToSend, null, 2)
+          );
+          const socketsInRoom = await io.in(roomName).fetchSockets();
+          console.log(
+            `👥 Número de sockets na sala ${roomName}:`,
+            socketsInRoom.length
+          );
+        } catch (erroDeDiagnostico) {
+          console.error(
+            "Falha no diagnostico do socket (o evento ja saiu):",
+            erroDeDiagnostico
+          );
+        }
       } else {
         console.log("❌ Socket.IO não configurado, pulando emissão de evento.");
       }
@@ -1021,7 +1030,15 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
         });
 
         if (completo) {
-          const [comOpcoes] = await comQuantidadeNasOpcoes([completo]);
+          // As opcoes com quantidade sao enfeite do payload; se a leitura
+          // falhar, o aviso sai com o dado legado — a copia velha na tela do
+          // painel seria pior.
+          let comOpcoes: typeof completo = completo;
+          try {
+            [comOpcoes] = await comQuantidadeNasOpcoes([completo]);
+          } catch (erroDeLeitura) {
+            console.error("Falha ao ler as opcoes do order_updated:", erroDeLeitura);
+          }
           const { order_user, ...resto } = comOpcoes;
           io.to(`tenant-${tenant.id}`).emit("order_updated", {
             ...resto,

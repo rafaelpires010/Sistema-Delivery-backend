@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { prismaTest } from "../test/db";
-import { createOrder } from "./orderController";
+import { createOrder, updateOrderStatus } from "./orderController";
 
 /**
  * A RESPOSTA DO createOrder E ENFEITE; O PEDIDO JA ESTA NO BANCO.
@@ -146,21 +146,49 @@ describe("createOrder: a leitura das opções depois do commit", () => {
 
   it("se o socket falhar depois do commit (adapter fora do ar), responde 201 e nao duplica", async () => {
     const c = await montar();
-    const emitidos: string[] = [];
+    const emitidos: { evento: string; id: number }[] = [];
     const io = {
       in: () => ({
         fetchSockets: async () => {
           throw new Error("adapter redis fora do ar");
         },
       }),
-      to: () => ({ emit: (e: string) => emitidos.push(e) }),
+      to: () => ({ emit: (e: string, p: any) => emitidos.push({ evento: e, id: p.id }) }),
     };
     const res = await pedir(c, io);
 
     expect(res.statusCode).toBe(201);
     expect(res.body.id).toBeTypeOf("number");
+    // O DIAGNOSTICO (`fetchSockets`) NUNCA IMPEDE O ESSENCIAL: a tela da
+    // cozinha tem de receber o pedido mesmo com o contador de sockets fora
+    // do ar. Sem isto, o cliente recebe 201 e ninguem prepara o pedido.
+    expect(emitidos).toEqual([{ evento: "new_order", id: res.body.id }]);
     expect(
       await prismaTest.order.count({ where: { id_tenant: c.tenant.id } })
     ).toBe(1);
+  });
+
+  it("updateOrderStatus: se a leitura das opcoes falhar, o order_updated sai mesmo assim", async () => {
+    const c = await montar();
+    const criado = await pedir(c);
+    expect(criado.statusCode).toBe(201);
+
+    lerFalha = true;
+    const emitidos: { evento: string; id: number }[] = [];
+    const io = {
+      to: () => ({ emit: (e: string, p: any) => emitidos.push({ evento: e, id: p.id }) }),
+    };
+    const res = mockRes();
+    await updateOrderStatus(
+      {
+        params: { tenantSlug: c.tenant.slug, orderId: String(criado.body.id) },
+        body: { status: "preparing" },
+        app: { get: () => io },
+      } as any,
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(emitidos).toEqual([{ evento: "order_updated", id: criado.body.id }]);
   });
 });
