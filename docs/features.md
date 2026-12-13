@@ -393,3 +393,19 @@ Essa forma ignora o resto do indice. A ordem importa: `-m` antes do `--`.
 
 Isto soma-se a regra que ja existia (nunca `git add -A` nem `git add .`, por
 causa do `dist/` versionado aqui e do `.env` versionado no painel).
+
+### Como restaurar o codigo depois de medir uma mutacao
+
+Medir mutacao (aplicar, ver vermelho, restaurar) e a unica prova de que um
+teste discrimina. O passo que da errado e a **restauracao**.
+
+- **Arvore limpa, tudo commitado:** `git checkout -- <arquivo>` e o certo.
+- **Ha trabalho nao commitado no arquivo:** `git checkout` volta ao HEAD e
+  **apaga o trabalho junto**. Use copia de backup e confirme com `cmp` que o
+  arquivo voltou identico. Nunca confie na memoria do que foi mudado.
+
+Aconteceu nesta sessao: a instrucao padrao dizia `git checkout --`, e o
+implementador percebeu que no caso dele isso destruiria a rodada inteira ainda
+nao commitada. Fez backup + `cmp` e avisou. Estava certo.
+
+**Antes de mandar alguem medir mutacao, diga qual dos dois casos e o dele.**
