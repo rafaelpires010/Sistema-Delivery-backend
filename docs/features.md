@@ -409,3 +409,22 @@ implementador percebeu que no caso dele isso destruiria a rodada inteira ainda
 nao commitada. Fez backup + `cmp` e avisou. Estava certo.
 
 **Antes de mandar alguem medir mutacao, diga qual dos dois casos e o dele.**
+
+### Backlog acrescentado em 2026-12-12 (achados da Task 11)
+
+- **`getAllOrders` nao tem paginacao.** O fatiamento em lotes tirou o erro 500,
+  mas a listagem do painel continua carregando **todos** os pedidos da loja de
+  uma vez. E o proximo gargalo conforme o historico cresce.
+- **`createOrder` imprime o pedido inteiro no log** (`console.log` do payload do
+  socket, via `JSON.stringify`), **com dados do cliente** — nome, telefone,
+  endereco. Higiene de log.
+- **O `catch` externo do `createOrder` devolve `details: error` ao cliente**,
+  expondo interno de servidor na resposta.
+- **O campo `quantidade` tem dois significados em respostas diferentes:**
+  **total da linha** na resposta do balcao, **por unidade do produto** na
+  resposta de pedido do delivery. Conferido na review: **nenhum consumidor le o
+  errado hoje**, e os dois lugares estao comentados. Mas e a mesma classe de
+  armadilha que originou o plano de 2026-12-04. Renomear um dos dois e mudanca
+  de API; fazer antes que o painel passe a ler esse campo.
+- **O `catch` da leitura pos-commit so faz `console.error`.** A falha e
+  silenciosa em producao: a comanda sai sem quantidade e ninguem e avisado.
