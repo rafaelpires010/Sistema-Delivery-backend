@@ -21,6 +21,7 @@ import {
 } from "../services/balcao/vendaDeBalcao";
 import { dataDoDia, diaDoCaixa, ehDiaValido, hoje } from "../services/financeiro/periodo";
 import { imprimirPedidoDaLoja } from "./impressoraController";
+import { opcoesDaLinha, opcoesPorLinha } from "../services/pedido/opcoesDoPedido";
 
 /**
  * Venda de balcao: o cliente esta na frente, paga e leva.
@@ -400,19 +401,19 @@ export const registrarVenda = async (req: Request, res: Response) => {
       // e troco —, e deduzir um do outro na tela daria duas contas para o
       // mesmo dinheiro.
       recebido: venda.recebido === null ? null : venda.recebido.toFixed(2),
-      itens: linhas.map(({ item, produto }) => ({
+      itens: linhas.map(({ item, produto, opcoes }) => ({
         nome: produto.nome,
         quantidade: item.quantidade,
         preco: new Prisma.Decimal(produto.preco.toFixed(2)).toFixed(2),
-        opcoes: item.complementIds.map((id) => {
-          const opcao = opcaoPorId.get(id)!;
-          return {
-            nome: opcao.product.nome,
-            preco: new Prisma.Decimal(
-              (opcao.precoNoGrupo ?? opcao.product.preco).toFixed(2)
-            ).toFixed(2),
-          };
-        }),
+        // UMA entrada por opcao distinta, nao uma por repeticao do id. A
+        // quantidade e o TOTAL na linha (por unidade vezes unidades do
+        // produto), o numero que a nota imprime; o preco e o de UMA unidade,
+        // o mesmo que ficou congelado na tabela.
+        opcoes: opcoes.map((o) => ({
+          nome: opcaoPorId.get(o.id_complement)!.product.nome,
+          quantidade: o.quantidade * item.quantidade,
+          preco: new Prisma.Decimal(o.preco_unitario.toFixed(2)).toFixed(2),
+        })),
       })),
     });
   } catch (e) {
@@ -460,6 +461,7 @@ export const listarVendas = async (req: Request, res: Response) => {
         order_user: { select: { nome: true } },
         products: {
           select: {
+            id: true,
             nome_produto: true,
             quantidade: true,
             preco_produto: true,
@@ -467,12 +469,16 @@ export const listarVendas = async (req: Request, res: Response) => {
             // primeira via: uma nota sem o "sem cebola" manda a cozinha
             // montar outro lanche.
             complements: {
-              select: { precoNoGrupo: true, product: { select: { nome: true, preco: true } } },
+              select: { id: true, precoNoGrupo: true, product: { select: { nome: true, preco: true } } },
             },
           },
         },
       },
     });
+
+    // A quantidade da opcao vive na tabela nova; `complements` e a sombra
+    // legada, usada so para linha que a nova nao tem (pedido do codigo antigo).
+    const novas = await opcoesPorLinha(vendas.flatMap((v) => v.products.map((p) => p.id)));
 
     const concluidas = vendas.filter((v) => v.status !== "cancelled");
     const total = concluidas.reduce(
@@ -500,11 +506,10 @@ export const listarVendas = async (req: Request, res: Response) => {
           nome: p.nome_produto,
           quantidade: p.quantidade,
           preco: p.preco_produto.toFixed(2),
-          opcoes: p.complements.map((c) => ({
-            nome: c.product.nome,
-            preco: new Prisma.Decimal(
-              (c.precoNoGrupo ?? c.product.preco).toFixed(2)
-            ).toFixed(2),
+          opcoes: opcoesDaLinha(novas.get(p.id), p.complements).map((o) => ({
+            nome: o.nome,
+            quantidade: o.quantidade * p.quantidade,
+            preco: new Prisma.Decimal(o.preco_unitario.toFixed(2)).toFixed(2),
           })),
         })),
       })),

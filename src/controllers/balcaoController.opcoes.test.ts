@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { Prisma } from "@prisma/client";
 import { prismaTest, limparEstoque } from "../test/db";
-import { registrarVenda } from "./balcaoController";
+import { registrarVenda, listarVendas } from "./balcaoController";
 
 /**
  * A VENDA DE BALCAO TAMBEM GRAVA NAS DUAS TABELAS.
@@ -572,5 +572,50 @@ describe("a venda de balcao grava a opcao nas DUAS tabelas", () => {
     );
     expect(await contarNovas(opcao.id)).toBe(0);
     expect(await contarLegadas(opcao.id)).toBe(0);
+  });
+
+  /**
+   * A RESPOSTA NAO REPETE: uma entrada por opcao DISTINTA, com quantidade.
+   *
+   * A resposta saia com uma entrada por repeticao do id ("2x cremosinho" =
+   * duas entradas). A quantidade e o TOTAL da opcao na linha — por unidade do
+   * produto vezes as unidades do produto —, que e o numero que a nota
+   * imprime. Duas linhas, produto 2x e opcao 2x: se a resposta contasse
+   * entradas, ou somasse so um dos niveis, daria 2 em vez de 4.
+   */
+  it("a resposta e a listagem trazem uma entrada por opcao distinta, com quantidade", async () => {
+    const { tenant, pix, lanche, opcao, opcaoGratis, opcaoBarbecue } =
+      await cenario();
+
+    const res = await vender(tenant.slug, {
+      formaPagamentoId: pix.id,
+      itens: [
+        {
+          productId: lanche.id,
+          quantidade: 2,
+          complementIds: [opcao.id, opcao.id, opcaoGratis.id],
+        },
+        { productId: lanche.id, quantidade: 1, complementIds: [opcaoBarbecue.id] },
+      ],
+    });
+    expect(res.statusCode).toBe(201);
+
+    const doNome = (a: { nome: string }, b: { nome: string }) =>
+      a.nome.localeCompare(b.nome);
+    const esperado = [
+      [
+        { nome: "Cheddar", quantidade: 2, preco: "0.00" },
+        { nome: "Cremosinho", quantidade: 4, preco: "2.50" },
+      ],
+      [{ nome: "Barbecue", quantidade: 1, preco: "1.50" }],
+    ];
+
+    expect(res.body.itens.map((i: any) => [...i.opcoes].sort(doNome))).toEqual(esperado);
+
+    // A reimpressao le o mesmo pedido pela listagem do dia e tem de sair igual.
+    const lista = mockRes();
+    await listarVendas({ params: { tenantSlug: tenant.slug }, query: {} } as any, lista);
+    const venda = lista.body.vendas.find((v: any) => v.id === res.body.id);
+    expect(venda.itens.map((i: any) => [...i.opcoes].sort(doNome))).toEqual(esperado);
   });
 });

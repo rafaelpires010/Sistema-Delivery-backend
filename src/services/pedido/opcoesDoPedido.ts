@@ -105,3 +105,48 @@ export function opcoesDaLinha(
     preco_unitario: c.precoNoGrupo ?? c.product.preco,
   }));
 }
+
+/** Uma opcao como as listagens a devolvem: a da juncao legada, ja com `product`. */
+type OpcaoNaResposta = OpcaoLegada & Record<string, unknown>;
+
+/**
+ * Troca, em cada linha de cada pedido, a lista `complements` (a SOMBRA
+ * legada: um par por opcao, sem quantidade) pela lista de verdade: uma
+ * entrada por opcao DISTINTA, com `quantidade` (por unidade do produto) e
+ * `preco_unitario` (congelado).
+ *
+ * O formato continua o de sempre — o objeto da opcao com `product` dentro —
+ * para o painel e a loja nao precisarem de dois leitores; so ganha dois
+ * campos. Quando a tabela nova nao tem a linha (pedido do codigo antigo),
+ * cai na legada com quantidade 1 (ver `opcoesDaLinha`).
+ *
+ * Roda DEPOIS do commit quando o pedido acabou de ser criado: o cliente
+ * global nao enxerga linhas de uma transacao ainda aberta.
+ */
+export async function comQuantidadeNasOpcoes<
+  O extends { products: { id: number; complements: any[] }[] }
+>(pedidos: O[]): Promise<O[]> {
+  const ids = pedidos.flatMap((p) => p.products.map((l) => l.id));
+  const novas = await opcoesPorLinha(ids);
+
+  return pedidos.map((pedido) => ({
+    ...pedido,
+    products: pedido.products.map((linha) => {
+      const legadas = linha.complements as OpcaoNaResposta[];
+      const porId = new Map(legadas.map((c) => [c.id, c]));
+      return {
+        ...linha,
+        complements: opcoesDaLinha(novas.get(linha.id), legadas).map((o) => ({
+          // O objeto legado traz o produto inteiro (categoria, imagem...);
+          // sem ele, o minimo que a tela precisa para mostrar o nome.
+          ...(porId.get(o.id_complement) ?? {
+            id: o.id_complement,
+            product: { nome: o.nome },
+          }),
+          quantidade: o.quantidade,
+          preco_unitario: o.preco_unitario,
+        })),
+      };
+    }),
+  })) as O[];
+}

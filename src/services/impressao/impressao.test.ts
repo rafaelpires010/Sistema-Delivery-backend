@@ -26,7 +26,7 @@ function pedido(sobre: Partial<PedidoParaNota> = {}): PedidoParaNota {
         nome: "Porção de Onion Rings",
         quantidade: 2,
         preco: "28.90",
-        opcoes: [{ nome: "Queijo mussarela", preco: "4.00" }],
+        opcoes: [{ nome: "Queijo mussarela", quantidade: 1, preco: "4.00" }],
       },
     ],
     subtotal: "69.80",

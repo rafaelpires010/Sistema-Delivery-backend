@@ -41,7 +41,7 @@ const SELECAO = {
       quantidade: true,
       preco_produto: true,
       complements: {
-        select: { precoNoGrupo: true, product: { select: { nome: true, preco: true } } },
+        select: { id: true, precoNoGrupo: true, product: { select: { nome: true, preco: true } } },
       },
     },
   },

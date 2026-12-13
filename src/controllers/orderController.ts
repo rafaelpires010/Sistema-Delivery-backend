@@ -15,6 +15,7 @@ import { ORIGEM_BALCAO } from "../services/balcao/vendaDeBalcao";
 import { notificarIfood } from "../services/ifood/notificarIfood";
 import { mudancaManualPermitida } from "../services/ifood/mudancaManual";
 import { mudancaDeStatusPermitida } from "../services/pedidos/statusTerminal";
+import { comQuantidadeNasOpcoes } from "../services/pedido/opcoesDoPedido";
 
 const prisma = new PrismaClient();
 const GUEST_ORDER_SECRET =
@@ -150,8 +151,11 @@ export const getAllOrders = async (req: Request, res: Response) => {
       },
     });
 
+    // As opcoes saem da tabela com quantidade, nao da juncao legada.
+    const comOpcoes = await comQuantidadeNasOpcoes(orders);
+
     // Transforma os dados para sempre ter o campo user preenchido
-    const transformedOrders = orders.map((order) => {
+    const transformedOrders = comOpcoes.map((order) => {
       const { order_user, ...rest } = order;
       return {
         ...rest,
@@ -211,7 +215,8 @@ export const getOrderById = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Pedido não encontrado." });
     }
 
-    res.status(200).json(order);
+    const [comOpcoes] = await comQuantidadeNasOpcoes([order]);
+    res.status(200).json(comOpcoes);
   } catch (error) {
     console.error("Erro ao buscar pedido:", error);
     res.status(500).json({ error: "Erro ao buscar pedido", details: error });
@@ -286,7 +291,7 @@ export const getAllOrdersByUserAndTenant = async (
         user: true,
       },
     });
-    res.status(200).json(orders);
+    res.status(200).json(await comQuantidadeNasOpcoes(orders));
   } catch (error) {
     console.error("Erro ao buscar pedidos:", error);
 
@@ -716,7 +721,7 @@ export const createOrder = async (req: Request, res: Response) => {
     // pedidos concorrentes que tocam o mesmo insumo enfileiram
     // e podem facilmente ultrapassar o padrão do Prisma para transação
     // interativa (5s), abortando com P2028.
-    const order = await prisma.$transaction(
+    const criadoNaTransacao = await prisma.$transaction(
       async (tx) => {
         const criado = await tx.order.create({
           data: orderCreateData as Prisma.OrderCreateInput,
@@ -807,6 +812,10 @@ export const createOrder = async (req: Request, res: Response) => {
       },
       { timeout: 15000 }
     );
+
+    // As opcoes saem da tabela nova, com quantidade. Depois do commit: dentro
+    // da transacao o cliente global nao enxerga o que ela acabou de gravar.
+    const [order] = await comQuantidadeNasOpcoes([criadoNaTransacao]);
 
     // Socket depois do commit: emitir dentro da transação faria um
     // rollback deixar um pedido fantasma na tela da cozinha — o impresso
@@ -988,7 +997,8 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
         });
 
         if (completo) {
-          const { order_user, ...resto } = completo;
+          const [comOpcoes] = await comQuantidadeNasOpcoes([completo]);
+          const { order_user, ...resto } = comOpcoes;
           io.to(`tenant-${tenant.id}`).emit("order_updated", {
             ...resto,
             user: completo.user || order_user || null,
@@ -1113,7 +1123,8 @@ export const getGuestOrderByToken = async (req: Request, res: Response) => {
         .json({ error: "Este pedido pertence a um usuário registrado." });
     }
 
-    res.status(200).json(order);
+    const [comOpcoes] = await comQuantidadeNasOpcoes([order]);
+    res.status(200).json(comOpcoes);
   } catch (error) {
     console.error("Erro ao buscar pedido de convidado:", error);
     res.status(500).json({ error: "Erro ao buscar pedido", details: error });
