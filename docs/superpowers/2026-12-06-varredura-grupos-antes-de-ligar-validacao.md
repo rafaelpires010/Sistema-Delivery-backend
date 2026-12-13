@@ -7,24 +7,37 @@ validar, **dado mal cadastrado vira venda recusada**.
 
 Estas consultas só leem. Nenhuma altera nada.
 
-## 1. Grupos que derrubariam o produto inteiro
+## 1. Grupos com máximo não configurado, que não limitam nada
 
-`max_escolha` zero ou negativo. Um negativo recusa **todo** pedido do produto,
-mesmo um que não encoste no grupo. Zero recusa qualquer pedido que use o grupo.
+> **Título corrigido em 2026-12-12.** Antes dizia "grupos que derrubariam o
+> produto inteiro". **Não derrubam.** Isso era verdade numa leitura literal do
+> valor, mas o servidor normaliza `max_escolha` nulo, zero, negativo ou
+> fracionário para **sem teto** (`validarEscolhas.ts:123`), justamente para que
+> um cadastro ruim nunca recuse pedido legítimo. O título antigo faria você
+> priorizar isto como urgência de deploy, e não é.
 
 ```sql
-SELECT c.id, c.nome, c.titulo, c.min_escolha, c.max_escolha, c.max_por_opcao,
-       t.slug AS loja
+SELECT c.id, COALESCE(c.titulo, c.nome) AS grupo,
+       c.min_escolha, c.max_escolha, c.max_por_opcao,
+       c.ativo, t.slug AS loja
 FROM "Complements" c
 JOIN "Tenant" t ON t.id = c.id_tenant
-WHERE c.max_escolha <= 0
-ORDER BY t.slug, c.nome;
+WHERE c.max_escolha IS NULL OR c.max_escolha <= 0
+ORDER BY t.slug, grupo;
 ```
 
-**Esperado: nenhuma linha.** Qualquer linha aqui é cadastro a corrigir antes
-do deploy. O conserto no código trata `<= 0` como "sem teto", então nada
-quebra, mas o grupo também não limita nada — o que provavelmente não é o que
-o lojista quis.
+(A versão anterior filtrava só `<= 0` e **perdia os nulos**, que são o caso mais
+comum de "não configurado".)
+
+**Como ler:** nada aqui quebra no deploy. O que cada linha significa é que
+**aquele grupo não limita coisa alguma** — o cliente pode levar quantas
+unidades quiser. Se algum desses deveria ter limite, é cadastro a corrigir, mas
+**sem pressa de deploy**.
+
+**Rode junto com a consulta 6**, que é a mesma população vista por outro
+ângulo: esses mesmos grupos são os que o painel estraga ao salvar. Se esta
+consulta devolver linhas, leia a 6 antes de mexer em qualquer um deles pelo
+painel.
 
 ## 2. Grupos que podem recusar o que o lojista nunca proibiu
 
@@ -55,23 +68,63 @@ Isto o sistema não decide sozinho — só o lojista sabe quais são quais.
 
 ## 3. Grupos impossíveis de satisfazer
 
-Mínimo maior que o máximo, ou mínimo maior que o número de opções.
+> **Corrigida em 2026-12-12.** A versão anterior desta consulta dizia que
+> mínimo maior que máximo torna o produto impossível de pedir. **Não torna** —
+> fui conferir `validarEscolhas.ts:131` e o servidor, nesse caso, zera o mínimo
+> e o grupo vira **opcional**. E a contagem de opções estava errada para grupo
+> com repetição, porque o mínimo conta **unidades**, e uma opção sozinha pode
+> contribuir várias. As duas coisas estão corrigidas abaixo.
+
+São duas situações diferentes, com consequências diferentes. A consulta devolve
+as duas, numa coluna `situacao`.
 
 ```sql
-SELECT c.id, c.nome, c.min_escolha, c.max_escolha,
-       COUNT(ci.id) AS qtd_opcoes, t.slug AS loja
+SELECT t.slug AS loja, c.id, COALESCE(c.titulo, c.nome) AS grupo,
+       c.min_escolha, c.max_escolha, c.max_por_opcao,
+       COUNT(ci.id) FILTER (WHERE ci.ativo) AS opcoes_ativas,
+       COUNT(ci.id) FILTER (WHERE ci.ativo)
+         * GREATEST(COALESCE(c.max_por_opcao, 1), 1) AS unidades_possiveis,
+       CASE
+         WHEN c.max_escolha IS NOT NULL AND c.max_escolha > 0
+              AND c.min_escolha > c.max_escolha
+           THEN 'minimo acima do maximo: o servidor ZERA o minimo, grupo vira OPCIONAL'
+         ELSE 'minimo acima da capacidade: o produto NAO FECHA pedido'
+       END AS situacao
 FROM "Complements" c
 JOIN "Tenant" t ON t.id = c.id_tenant
 LEFT JOIN "Complement" ci ON ci."complementsId" = c.id
-WHERE c.ativo = true
-GROUP BY c.id, t.slug
-HAVING (c.max_escolha IS NOT NULL AND c.min_escolha > c.max_escolha)
-    OR (c.min_escolha > COUNT(ci.id))
-ORDER BY t.slug, c.nome;
+WHERE c.ativo = true AND COALESCE(c.min_escolha, 0) > 0
+GROUP BY t.slug, c.id, c.titulo, c.nome, c.min_escolha, c.max_escolha,
+         c.max_por_opcao
+HAVING (c.max_escolha IS NOT NULL AND c.max_escolha > 0
+        AND c.min_escolha > c.max_escolha)
+    OR (c.min_escolha > COUNT(ci.id) FILTER (WHERE ci.ativo)
+                        * GREATEST(COALESCE(c.max_por_opcao, 1), 1))
+ORDER BY t.slug, grupo;
 ```
 
-**Esperado: nenhuma linha.** Uma linha aqui é um produto que ninguém consegue
-pedir depois que a validação entrar.
+**Como ler cada situação:**
+
+- **`minimo acima do maximo`** — o servidor zera o mínimo e o grupo passa a ser
+  **opcional**. O produto continua vendendo. Mas o **painel vai mentir**:
+  a frase-resumo dirá "Precisa escolher ao menos 5" para um grupo que, na
+  prática, ninguém é obrigado a preencher. Mentira na direção restritiva, menos
+  perigosa que o contrário, mas é configuração quebrada que vale arrumar.
+- **`minimo acima da capacidade`** — **este sim derruba o produto.** Nem
+  repetindo a mesma opção o cliente alcança o mínimo, então o pedido é recusado
+  sempre. Conserte **antes** do deploy.
+
+**Por que `max_por_opcao` entra na conta:** o mínimo conta **unidades**, não
+opções distintas. Um grupo com mínimo 3, duas opções e `max_por_opcao` 2 é
+satisfeito (2 de uma + 1 da outra). A versão antiga desta consulta marcaria
+esse grupo como impossível — falso alarme que custaria uma correção
+desnecessária na véspera do deploy.
+
+**`GREATEST(COALESCE(max_por_opcao, 1), 1)`** copia a normalização do servidor:
+`max_por_opcao` não configurado vale **1** (sem repetição), e nunca menos que 1.
+Atenção: essa coluna normaliza para 1, enquanto `max_escolha` nulo normaliza
+para *sem teto* — são nulos com significados diferentes, e o servidor os trata
+diferente de propósito.
 
 ## Por que isto não dá para medir daqui
 
@@ -140,3 +193,55 @@ também. Para as demais, abra o produto na loja e confira se o grupo aparece e
 se dá para avançar sem escolher — se der, esse produto também para.
 
 Nenhuma linha = nada a fazer.
+
+---
+
+## 6. Grupos sem teto, que o painel estraga ao salvar
+
+**Esta nao e sobre o deploy. E um defeito que ja existe hoje**, descoberto ao
+escrever a Task 12, e que esta consulta diz se te afeta de verdade ou se e so
+teoria.
+
+### O defeito, conferido no codigo
+
+O servidor trata `max_escolha` nulo, zero ou negativo como **SEM TETO**
+(`validarEscolhas.ts:123`). O painel discorda, em dois pontos, e os dois sao
+alcancaveis clicando:
+
+1. **Maximo nulo: o grupo vira "no maximo 1" ao salvar, em silencio.**
+   `Complements.tsx:840` inicializa o campo com `String(grupo?.max_escolha ?? 1)`.
+   Abrir um grupo sem teto para **qualquer** coisa — mudar o nome, marcar
+   destaque, acrescentar uma opcao — e clicar em Salvar grava `max_escolha: 1`.
+   O grupo passa a aceitar uma unidade so. Sem aviso, sem confirmacao.
+2. **Maximo zero: o botao Salvar fica morto, sem explicar.**
+   `numerosValidos` (`:874`) exige `max >= 1`. Com maximo zero o botao nunca
+   habilita, e a tela nao diz por que.
+
+E tambem **mostra o tipo errado**: `tipoDoGrupo` le `max ?? 1` e rotula um
+grupo sem teto como "Escolher uma".
+
+### A consulta
+
+```sql
+SELECT c.id AS grupo_id, COALESCE(c.titulo, c.nome) AS grupo,
+       t.slug AS loja,
+       c.min_escolha, c.max_escolha, c.max_por_opcao, c.ativo
+FROM "Complements" c
+JOIN "Tenant" t ON t.id = c.id_tenant
+WHERE c.max_escolha IS NULL OR c.max_escolha <= 0
+ORDER BY t.slug, c.id;
+```
+
+Roda em **todas** as lojas de proposito: o defeito e da plataforma.
+
+**Como ler:**
+
+- **Nenhuma linha** — e so teoria. O formulario exige maximo >= 1, entao grupo
+  criado pelo painel nunca cai nisso. Fica no backlog, sem pressa.
+- **Alguma linha** — cada uma e um grupo que o proximo Salvar estraga (maximo
+  nulo) ou que ja nao da para salvar (maximo zero). Me avise **antes** do
+  deploy: nao e causado por esta branch, mas e barato consertar junto, e o
+  lojista pode estragar a configuracao sozinho enquanto isso.
+
+**Nao conserte pelo banco** sem decidir o que o grupo deveria ser. Maximo nulo
+pode ser "sem teto" de propósito ou lixo de importacao — sao coisas diferentes.

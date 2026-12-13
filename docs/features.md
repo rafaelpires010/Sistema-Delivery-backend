@@ -358,3 +358,16 @@ servidor. A Vercel sobe a loja em minutos apos o merge.
 
 **Erro generico por alguns minutos e muito mais barato que cobrar a menos.**
 Nao inverta a ordem.
+
+### Armadilha: `npx tsc --noEmit` no painel checa ZERO arquivos
+
+No `purple-delivery-dashboard`, o `tsconfig.json` da raiz so tem `references`.
+Rodar `npx tsc --noEmit` ali **nao checa nada** e sai limpo — um verde que nao
+prova coisa nenhuma. O baseline de **8 erros pre-existentes** so aparece com:
+
+```
+npx tsc --noEmit -p tsconfig.app.json
+```
+
+Quem conferir typecheck nesse repo sem o `-p` vai achar que esta tudo certo.
+Medido nesta sessao, com e sem a mudanca.
