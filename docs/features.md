@@ -512,3 +512,35 @@ em producao e sempre compilado na hora, do `src/` daquele commit.
 
 **Fica no backlog:** tirar `dist/` do versionamento. Ele so gera ruido em
 `git status` e sustos como este.
+
+### PERIGO: mergear a loja NAO e a mesma coisa que mergear o backend
+
+Esta e a armadilha operacional mais cara desta branch, e nao esta no codigo.
+
+- **Mergear a loja ou o painel E o deploy.** A Vercel sobe sozinha, em minutos,
+  sem ninguem pedir.
+- **Mergear o backend NAO e o deploy.** O backend sobe por SSH manual na VPS,
+  um passo separado que **nunca foi executado nesta maquina** (a chave tem
+  passphrase).
+
+Se as tres PRs forem fechadas na mesma sessao, a loja nova sobe em minutos e o
+backend antigo continua servindo por **horas ou dias**. Nessa janela:
+
+> a loja manda `{id, quantidade}`, o servidor antigo le so `sc.id` e ignora a
+> quantidade, e a checagem de integridade **passa**. "2x Coca" entra como
+> **1x Coca** e o cliente e **cobrado por 1**. Em todo pedido com opcao
+> repetida. Em silencio.
+
+#### Ordem no dia, com a amarra explicita
+
+1. Backup do banco.
+2. Rodar as **consultas 5 e 6** da varredura (ver o documento da varredura).
+3. `docker compose build` e a migration, **fora do pico**.
+4. Subir o backend e **confirmar o restart**: bater num endpoint e ver
+   comportamento novo (por exemplo, um pedido que viole a regra tem de voltar
+   400 com a mensagem do grupo).
+5. **So depois do passo 4 confirmado**, mergear a loja e o painel.
+
+**Nunca feche as tres PRs juntas.** A ordem inversa (loja primeiro) cobra a
+menos; a ordem certa custa, no maximo, alguns minutos de mensagem de erro
+generica para quem montar um pedido invalido.
