@@ -371,3 +371,25 @@ npx tsc --noEmit -p tsconfig.app.json
 
 Quem conferir typecheck nesse repo sem o `-p` vai achar que esta tudo certo.
 Medido nesta sessao, com e sem a mudanca.
+
+### Regra de commit quando ha trabalho concorrente no repo
+
+`git add <caminho> && git commit -m "..."` **nao** commita so o que voce
+adicionou: commita o **indice inteiro**. Se outro processo tiver arquivos
+staged — e um implementador costuma deixar staged justamente para poder
+restaurar com `git checkout` depois de medir mutacoes — eles entram no seu
+commit, com a sua mensagem.
+
+Aconteceu nesta sessao: um commit rotulado `docs:` levou junto 435 linhas de
+codigo de outra tarefa.
+
+**Use sempre a forma limitada por caminho:**
+
+```
+git commit -m "mensagem" -- caminho/do/arquivo outro/caminho
+```
+
+Essa forma ignora o resto do indice. A ordem importa: `-m` antes do `--`.
+
+Isto soma-se a regra que ja existia (nunca `git add -A` nem `git add .`, por
+causa do `dist/` versionado aqui e do `.env` versionado no painel).
