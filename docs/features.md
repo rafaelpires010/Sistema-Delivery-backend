@@ -484,3 +484,31 @@ diferenca que nao e a sua mutacao.
 Use python (ou o editor de arquivos) para mutar uma linha, e confira com
 `grep -c` antes e depois — a contagem muda de 1 para 0, ou de 0 para 1. E uma
 prova que nao depende de fim de linha.
+
+### O `dist/` versionado NAO vai para producao (conferido)
+
+O repo versiona `dist/`, e esta branch nao o atualizou. Isso levantou a duvida
+de se o deploy subiria codigo compilado velho. **Nao sobe.** Conferido na
+cadeia inteira:
+
+1. `.dockerignore` linha 2 exclui `dist` — o compilado versionado **nao entra**
+   no contexto de build.
+2. O estagio `compilacao` do Dockerfile roda `npx prisma generate && npm run
+   build`, gerando `dist/` do zero a partir do `src/`.
+3. O estagio `execucao` faz `COPY --from=compilacao /app/dist ./dist` e sobe com
+   `CMD ["node", "dist/server.js"]`.
+
+Ou seja, o `dist/` do git e **peso morto**: nunca chega ao servidor. O que roda
+em producao e sempre compilado na hora, do `src/` daquele commit.
+
+**Duas consequencias praticas:**
+- Nao e preciso rodar build antes de subir a branch. O `docker compose build`
+  faz.
+- `npx prisma generate` roda **no build**, entao em producao o cliente Prisma
+  **conhece** `Order_Product_Complement`. O SQL cru foi escrito porque o
+  `generate` falha com EPERM **nesta maquina Windows**, nao porque a tabela
+  seja invisivel em producao. O SQL cru funciona nos dois casos; so nao
+  confunda o motivo.
+
+**Fica no backlog:** tirar `dist/` do versionamento. Ele so gera ruido em
+`git status` e sustos como este.
