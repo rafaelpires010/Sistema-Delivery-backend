@@ -539,6 +539,22 @@ backend antigo continua servindo por **horas ou dias**. Nessa janela:
 4. Subir o backend e **confirmar o restart**: bater num endpoint e ver
    comportamento novo (por exemplo, um pedido que viole a regra tem de voltar
    400 com a mensagem do grupo).
+
+   **A confirmacao mais barata, sem montar payload a mao:** fazer um pedido
+   normal pela loja que esta no ar (a antiga) e conferir que a tabela nova
+   recebeu linha:
+
+   ```sql
+   SELECT opc.id_order_product, opc.id_complement, opc.quantidade,
+          opc.preco_unitario
+     FROM "Order_Product_Complement" opc
+     JOIN "Order_Product" op ON op.id = opc.id_order_product
+    WHERE op."orderId" = <o id do pedido que voce acabou de fazer>;
+   ```
+
+   Linha na tabela nova = o codigo novo esta rodando (a escrita e dupla, na
+   tabela nova e na legada). Zero linha = o container subiu com o codigo
+   antigo, e **nao** se pode mergear as frentes.
 5. **So depois do passo 4 confirmado**, mergear a loja e o painel.
 
 **Nunca feche as tres PRs juntas.** A ordem inversa (loja primeiro) cobra a
