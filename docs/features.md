@@ -545,11 +545,15 @@ backend antigo continua servindo por **horas ou dias**. Nessa janela:
    recebeu linha:
 
    ```sql
-   SELECT opc.id_order_product, opc.id_complement, opc.quantidade,
+   SELECT o.id AS pedido, op.id AS linha, op.quantidade AS qt_produto,
+          opc.id_complement, opc.quantidade AS qt_opcao,
           opc.preco_unitario
-     FROM "Order_Product_Complement" opc
-     JOIN "Order_Product" op ON op.id = opc.id_order_product
-    WHERE op."orderId" = <o id do pedido que voce acabou de fazer>;
+     FROM "Order" o
+     JOIN "Order_Product" op  ON op.id_order = o.id
+     LEFT JOIN "Order_Product_Complement" opc
+            ON opc.id_order_product = op.id
+    WHERE o.id = (SELECT MAX(id) FROM "Order")
+    ORDER BY op.id;
    ```
 
    Linha na tabela nova = o codigo novo esta rodando (a escrita e dupla, na
