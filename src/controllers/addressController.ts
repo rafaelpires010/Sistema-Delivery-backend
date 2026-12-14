@@ -91,7 +91,9 @@ export const createAddress = async (req: ExtendedRequest, res: Response) => {
         cep,
         cidade,
         bairro,
-        id_cidade,
+        // A coluna e NOT NULL; 0 e o que o Checkout da loja ja
+        // mandava (`parseInt(address.cityCode) || 0`).
+        id_cidade: id_cidade ?? 0,
         estado,
         complemento,
       },
@@ -160,7 +162,9 @@ export const editAddress = async (req: ExtendedRequest, res: Response) => {
         cep,
         cidade,
         bairro,
-        id_cidade,
+        // `undefined` o Prisma IGNORA, entao editar sem mandar o
+        // codigo PRESERVA o que ja estava — nao zera.
+        id_cidade: id_cidade ?? undefined,
         estado,
         complemento,
       },
