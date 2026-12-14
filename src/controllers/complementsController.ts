@@ -53,7 +53,7 @@ function maximoValido(valor: unknown): number | undefined {
 }
 
 const ERRO_MAXIMO =
-  "max_escolha deve ser um numero inteiro maior que zero (o maximo de unidades do grupo).";
+  "max_escolha deve ser um número inteiro maior que zero (o máximo de unidades do grupo).";
 
 // Criar um novo grupo de complementos
 export const createComplementsGroup = async (req: Request, res: Response) => {
