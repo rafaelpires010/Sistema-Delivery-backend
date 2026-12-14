@@ -21,6 +21,7 @@ import {
 } from "../services/balcao/vendaDeBalcao";
 import { dataDoDia, diaDoCaixa, ehDiaValido, hoje } from "../services/financeiro/periodo";
 import { imprimirPedidoDaLoja } from "./impressoraController";
+import { montarItensDaResposta } from "../services/balcao/respostaDaVenda";
 import { opcoesDaLinha, opcoesPorLinha } from "../services/pedido/opcoesDoPedido";
 
 /**
@@ -375,17 +376,36 @@ export const registrarVenda = async (req: Request, res: Response) => {
      * dizer "venda registrada, mas a nota nao saiu" — com a reimpressao a um
      * toque, em vez de um erro que faz a pessoa vender tudo de novo.
      */
-    const impressao = await imprimirPedidoDaLoja(tenant.id, criada.id).catch((e) => ({
-      ok: false as const,
-      erro: e?.message ?? "falha ao imprimir",
-    }));
+    // O try cobre tambem o throw SINCRONO de `imprimirPedidoDaLoja`, que o
+    // `.catch` sozinho nao pega.
+    let impressao: Awaited<ReturnType<typeof imprimirPedidoDaLoja>>;
+    try {
+      impressao = await imprimirPedidoDaLoja(tenant.id, criada.id);
+    } catch (e: any) {
+      console.error(`Venda ${criada.id} gravada; falha ao imprimir a nota:`, e);
+      impressao = { ok: false as const, erro: e?.message ?? "falha ao imprimir" };
+    }
 
     /**
      * A RESPOSTA CARREGA A NOTA INTEIRA. A cozinha imprime o que foi
      * GRAVADO, com os precos que o servidor decidiu — nao o que a tela
      * achava que ia gravar. Sem isso, a nota seria montada do carrinho do
      * tablet e poderia imprimir um preco que o banco nao tem.
+     *
+     * NADA POS-COMMIT PODE VIRAR ERRO PARA O OPERADOR (mesma regra do
+     * `createOrder`): a venda ja foi cobrada e o estoque ja baixou, e um 500
+     * aqui faria o operador refazer a venda, duplicando as duas coisas. O
+     * essencial (id, total, forma) e montado primeiro, de dados que ja estao
+     * em maos; a impressao e os itens sao enfeite, cada um protegido, e a resposta
+     * nunca depende deles.
      */
+    let itens: ReturnType<typeof montarItensDaResposta> = [];
+    try {
+      itens = montarItensDaResposta(linhas, (id) => opcaoPorId.get(id)?.product.nome);
+    } catch (e) {
+      console.error(`Venda ${criada.id} gravada; falha ao montar os itens da resposta:`, e);
+    }
+
     return res.status(201).json({
       id: criada.id,
       total: total.toFixed(2),
@@ -401,20 +421,7 @@ export const registrarVenda = async (req: Request, res: Response) => {
       // e troco —, e deduzir um do outro na tela daria duas contas para o
       // mesmo dinheiro.
       recebido: venda.recebido === null ? null : venda.recebido.toFixed(2),
-      itens: linhas.map(({ item, produto, opcoes }) => ({
-        nome: produto.nome,
-        quantidade: item.quantidade,
-        preco: new Prisma.Decimal(produto.preco.toFixed(2)).toFixed(2),
-        // UMA entrada por opcao distinta, nao uma por repeticao do id. A
-        // quantidade e o TOTAL na linha (por unidade vezes unidades do
-        // produto), o numero que a nota imprime; o preco e o de UMA unidade,
-        // o mesmo que ficou congelado na tabela.
-        opcoes: opcoes.map((o) => ({
-          nome: opcaoPorId.get(o.id_complement)!.product.nome,
-          quantidade: o.quantidade * item.quantidade,
-          preco: new Prisma.Decimal(o.preco_unitario.toFixed(2)).toFixed(2),
-        })),
-      })),
+      itens,
     });
   } catch (e) {
     console.error("Erro ao registrar venda de balcão:", e);

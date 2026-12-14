@@ -34,6 +34,27 @@ function textoOuNulo(valor: unknown): string | null {
   return texto === "" ? null : texto;
 }
 
+/**
+ * `max_escolha` que a ESCRITA aceita: inteiro maior que zero (numero ou texto
+ * numerico). Devolve `undefined` para o que nao e.
+ *
+ * So guarda a entrada de dado NOVO. A leitura (`validarEscolhas`) continua
+ * tratando dado velho e ruim (<= 0, nao inteiro) como "sem teto": nao
+ * unificar, uma recusa na leitura derrubaria pedido legitimo.
+ */
+function maximoValido(valor: unknown): number | undefined {
+  const n =
+    typeof valor === "number"
+      ? valor
+      : typeof valor === "string" && /^\s*\d+\s*$/.test(valor)
+        ? Number(valor)
+        : NaN;
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+const ERRO_MAXIMO =
+  "max_escolha deve ser um numero inteiro maior que zero (o maximo de unidades do grupo).";
+
 // Criar um novo grupo de complementos
 export const createComplementsGroup = async (req: Request, res: Response) => {
   const {
@@ -47,6 +68,14 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
 
   if (!tenantSlug) {
     return res.status(400).json({ error: "Slug do tenant é obrigatório" });
+  }
+
+  // Ausente (undefined, null ou "") mantem o padrao 1; presente tem de valer.
+  const maximoAusente =
+    max_escolha === undefined || max_escolha === null || max_escolha === "";
+  const maximo = maximoAusente ? 1 : maximoValido(max_escolha);
+  if (maximo === undefined) {
+    return res.status(400).json({ error: ERRO_MAXIMO });
   }
 
   try {
@@ -83,7 +112,7 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
         // deixaria o cliente lendo um titulo em branco.
         titulo: textoOuNulo(titulo),
         min_escolha: min_escolha ? parseInt(min_escolha) : 0,
-        max_escolha: max_escolha ? parseInt(max_escolha) : 1,
+        max_escolha: maximo,
         max_por_opcao: repeticao(max_por_opcao),
         // Formulario manda booleano como string; so "true" liga.
         destaque: destaque === true || destaque === "true",
@@ -215,6 +244,11 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
   const { groupId, tenantSlug } = req.params;
   const { nome, titulo, min_escolha, max_escolha, max_por_opcao, destaque, ativo } = req.body;
 
+  // Ausente nao mexe; presente (inclusive null e "") tem de ser inteiro > 0.
+  if (max_escolha !== undefined && maximoValido(max_escolha) === undefined) {
+    return res.status(400).json({ error: ERRO_MAXIMO });
+  }
+
   const dataToUpdate: any = {};
   if (nome) dataToUpdate.nome = nome;
   // Presente (inclusive "") grava; ausente nao mexe. E assim que se LIMPA o
@@ -228,7 +262,7 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
   if ("destaque" in req.body)
     dataToUpdate.destaque = destaque === true || destaque === "true";
   if (max_escolha !== undefined)
-    dataToUpdate.max_escolha = parseInt(max_escolha);
+    dataToUpdate.max_escolha = maximoValido(max_escolha);
   if (ativo !== undefined) dataToUpdate.ativo = ativo;
 
   try {
