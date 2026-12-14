@@ -63,3 +63,19 @@ Tudo abaixo precisa de olho humano na tela: nenhum teste automatizado cobre.
       um com 2x Coca e outro com 1x Coca. Tem de aparecer como **dois** itens.
 - [ ] **Quantidade aparece como `2x`** no carrinho, na gaveta e no resumo do
       checkout — e **sem** `1x` quando a quantidade e 1. (So depois da Task 11.)
+
+## Painel — grupo com máximo inválido já gravado (sem teste automatizado)
+
+Este repo não tem teste de página, então estes dois itens só o navegador
+prova. Precisa de um grupo com `max_escolha` 0 ou negativo no banco — a
+consulta 6 da varredura diz se existe algum; se não existir, dá para criar
+um à mão no banco de dev.
+
+- [ ] Abrir esse grupo para editar. Os campos **Mínimo** e **Máximo**
+      aparecem (antes ficavam escondidos, porque o grupo era lido como
+      "escolha única") e o Máximo mostra o valor ruim.
+- [ ] Abaixo do formulário há uma linha vermelha dizendo por que o
+      **Salvar** está desabilitado. Corrigir o Máximo para 1 ou mais
+      habilita o Salvar, e salvar funciona.
+- [ ] Um grupo normal de escolha única **continua** sem mostrar os campos
+      Mínimo e Máximo, e sem a linha vermelha.
