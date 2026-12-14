@@ -556,9 +556,26 @@ backend antigo continua servindo por **horas ou dias**. Nessa janela:
     ORDER BY op.id;
    ```
 
-   Linha na tabela nova = o codigo novo esta rodando (a escrita e dupla, na
-   tabela nova e na legada). Zero linha = o container subiu com o codigo
-   antigo, e **nao** se pode mergear as frentes.
+   **ARMADILHA, e eu cai nela:** a propria migration faz BACKFILL da tabela
+   nova a partir da legada, para TODOS os pedidos antigos. Entao achar linha
+   no ultimo pedido nao prova nada se esse pedido for anterior ao deploy —
+   ele foi backfillado. A consulta acima so vale se o pedido for NOVO.
+
+   Confirme a idade antes de concluir qualquer coisa:
+
+   ```sql
+   SELECT o.id, o."dataHora_order", now() AS agora,
+          now() - o."dataHora_order" AS idade
+     FROM "Order" o
+    WHERE o.id = (SELECT MAX(id) FROM "Order");
+   ```
+
+   Idade em minutos = pedido feito depois do deploy, e ai linha na tabela
+   nova prova que o codigo novo esta rodando (a escrita e dupla, na tabela
+   nova e na legada). Idade em horas ou dias = ninguem fez pedido novo, a
+   linha e backfill, e **nao ha confirmacao nenhuma**: faca um pedido com
+   complemento e repita. Zero linha num pedido novo = o container subiu com
+   o codigo antigo, e **nao** se pode mergear as frentes.
 5. **So depois do passo 4 confirmado**, mergear a loja e o painel.
 
 **Nunca feche as tres PRs juntas.** A ordem inversa (loja primeiro) cobra a
