@@ -1,6 +1,6 @@
 import { Request, RequestHandler, Response } from "express";
 import { findUserByEmail } from "../services/user";
-import { createJWT, gerarToken } from "../middlewares/jwt";
+import { gerarToken } from "../middlewares/jwt";
 import { ExtendedRequest } from "../types/extended-request";
 import { signinSchema } from "../schema/signin";
 import { PrismaClient } from "@prisma/client";

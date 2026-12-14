@@ -18,5 +18,17 @@ export const signupSchema = z.object({
     .string({ message: "Senha é obrigatória" })
     .min(6, { message: "A senha deve ter pelo menos 6 caracteres." })
     .max(30, { message: "A senha deve ter no máximo 30 caracteres." }),
-  admin: z.boolean().optional(),
 });
+
+// NAO VOLTE A ACEITAR `admin` AQUI.
+//
+// Este schema valida o corpo de POST /signup, que e publico e sem token: e o
+// cadastro de cliente da vitrine. Enquanto ele aceitou `admin: z.boolean()`,
+// qualquer pessoa na internet mandava {"admin": true} no cadastro e o
+// controller criava um UserRole com o SUPER_ADMIN_ROLE — o mesmo vinculo que
+// o signinSuperAdmin confere. Um campo opcional no schema do cadastro valia
+// acesso de super admin da plataforma.
+//
+// O `z.object` do zod DESCARTA chave desconhecida em vez de recusar o corpo,
+// entao um cliente antigo que ainda mande `admin` continua recebendo 201.
+// Super admin se cria pelo seed (src/seed.ts), com acesso ao banco.

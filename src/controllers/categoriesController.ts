@@ -234,7 +234,9 @@ export const updateCategory: RequestHandler = async (
 
     // Atualizar a categoria
     const updatedCategory = await prisma.category.update({
-      where: { id: categoryId },
+      // `id_tenant` no `where`, e nao so o id: a trava da escrita nao pode
+      // depender de a checagem acima ter sido feita.
+      where: { id: categoryId, id_tenant: tenant.id },
       data: body.data,
     });
 
@@ -286,9 +288,10 @@ export const deleteCategory: RequestHandler = async (
         .json({ error: "Categoria não encontrada ou não pertence ao tenant." });
     }
 
-    // Deletar a categoria
+    // Deletar a categoria. O `id_tenant` repete a checagem acima dentro da
+    // propria escrita: apagar a categoria de outra loja seria irreversivel.
     await prisma.category.delete({
-      where: { id: categoryId },
+      where: { id: categoryId, id_tenant: tenant.id },
     });
 
     res.status(204).send(); // No content
@@ -340,7 +343,9 @@ export const toggleCategoryStatus: RequestHandler = async (
 
     // Alternar o status da categoria
     const updatedCategory = await prisma.category.update({
-      where: { id: categoryId },
+      // `id_tenant` tambem aqui: desligar a categoria do vizinho tiraria o
+      // cardapio dele do ar.
+      where: { id: categoryId, id_tenant: tenant.id },
       data: {
         ativo: !category.ativo, // Inverte o status atual
       },
@@ -418,7 +423,11 @@ export const reordenarCategorias = async (req: Request, res: Response) => {
 
     await prisma.$transaction(
       numeros.map((id, indice) =>
-        prisma.category.update({ where: { id }, data: { ordem: indice + 1 } })
+        prisma.category.update({
+          // `id_tenant` tambem na escrita, e nao so na conferencia acima.
+          where: { id, id_tenant: tenant.id },
+          data: { ordem: indice + 1 },
+        })
       )
     );
 

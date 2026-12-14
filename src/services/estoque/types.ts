@@ -17,7 +17,7 @@ export type FichaResolvida = {
 export type CartItemLike = {
   product: {
     id: number;
-    selectedComplements?: { product: { id: number } }[];
+    selectedComplements?: { product: { id: number }; quantidade?: number }[];
   };
   qt: number;
 };

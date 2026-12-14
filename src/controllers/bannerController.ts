@@ -126,9 +126,10 @@ export const deleteBannerByID: RequestHandler = async (
         .json({ error: "Banner não encontrado ou não pertence ao tenant." });
     }
 
-    // Deletar o produto
+    // Deletar o banner. O `id_tenant` repete a checagem acima dentro da
+    // propria escrita: apagar o banner de outra loja seria irreversivel.
     await prisma.banner.delete({
-      where: { id: bannerId },
+      where: { id: bannerId, id_tenant: tenant.id },
     });
 
     res.status(200).json({ message: "Banner deletado com sucesso." });

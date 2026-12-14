@@ -1,16 +1,21 @@
 import { Request, Response } from "express";
 import { Prisma, PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
+import { ExtendedRequest } from "../types/extended-request";
 import { randomBytes } from "crypto";
-import { consumoDoCarrinho, explodirFicha } from "../services/estoque/explodirFicha";
+import { agruparEscolhas } from "../services/pedido/agruparEscolhas";
+import { validarEscolhas } from "../services/pedido/validarEscolhas";
+import { explodirFicha } from "../services/estoque/explodirFicha";
+import type { ItemConsumo } from "../services/estoque/types";
 import { carregarFichas } from "../services/estoque/carregarFichas";
-import { somaDasOpcoes } from "../services/cardapio/precoDaOpcao";
+import { precoDaOpcao } from "../services/cardapio/precoDaOpcao";
 import { aplicarMovimentos } from "../services/estoque/aplicarMovimentos";
 import { estornarPedido } from "../services/estoque/estornarPedido";
 import { ORIGEM_BALCAO } from "../services/balcao/vendaDeBalcao";
 import { notificarIfood } from "../services/ifood/notificarIfood";
 import { mudancaManualPermitida } from "../services/ifood/mudancaManual";
 import { mudancaDeStatusPermitida } from "../services/pedidos/statusTerminal";
+import { comQuantidadeNasOpcoes } from "../services/pedido/opcoesDoPedido";
 
 const prisma = new PrismaClient();
 const GUEST_ORDER_SECRET =
@@ -33,20 +38,24 @@ const ORDER_INCLUDE = {
   statuses: true,
 } satisfies Prisma.OrderInclude;
 
-interface SelectedComplement {
-  id: number;
-  product: {
-    id: number;
-    nome: string;
-    preco: number;
-  };
-}
-
+/**
+ * O que o CORPO da requisicao pode dizer sobre um produto do carrinho: o id,
+ * e as opcoes escolhidas. Mais nada.
+ *
+ * `nome` e `preco` SAIRAM DAQUI de proposito. O checkout comecava o preco do
+ * item em `item.product.preco` e gravava `nome_produto`/`preco_produto` com
+ * o que o navegador mandou: quem editasse o corpo pagava o que quisesse.
+ * Os dois agora vem da linha de `Product` que o controller ja lia do banco, e
+ * sem os campos aqui nao ha como voltar a usa-los por engano.
+ *
+ * `selectedComplements` e `unknown` porque os dois formatos em circulacao
+ * (id repetido da loja antiga e `{ id, quantidade }`) so convergem dentro de
+ * `agruparEscolhas`. Tipar aqui seria descrever um dos dois e mentir sobre o
+ * outro — e convidaria alguem a ler o payload cru de novo.
+ */
 interface CartProduct {
   id: number;
-  nome: string;
-  preco: number;
-  selectedComplements?: SelectedComplement[];
+  selectedComplements?: unknown;
 }
 
 interface CartItem {
@@ -142,8 +151,11 @@ export const getAllOrders = async (req: Request, res: Response) => {
       },
     });
 
+    // As opcoes saem da tabela com quantidade, nao da juncao legada.
+    const comOpcoes = await comQuantidadeNasOpcoes(orders);
+
     // Transforma os dados para sempre ter o campo user preenchido
-    const transformedOrders = orders.map((order) => {
+    const transformedOrders = comOpcoes.map((order) => {
       const { order_user, ...rest } = order;
       return {
         ...rest,
@@ -159,12 +171,19 @@ export const getAllOrders = async (req: Request, res: Response) => {
 };
 
 export const getOrderById = async (req: Request, res: Response) => {
-  const { id } = req.params;
+  const { id, tenantSlug } = req.params;
 
   try {
-    // Verificar se o pedido existe
-    const order = await prisma.order.findUnique({
-      where: { id: Number(id) },
+    /**
+     * O pedido DESTA loja, e nao o pedido de id tal.
+     *
+     * A busca era `where: { id }` — e o id do pedido e global. Qualquer
+     * lojista logado lia o pedido de qualquer outra loja: nome, telefone,
+     * endereco completo do cliente, itens e valor. O id do pedido e um
+     * inteiro sequencial, entao nem era preciso adivinhar.
+     */
+    const order = await prisma.order.findFirst({
+      where: { id: Number(id), tenant: { slug: tenantSlug } },
       include: {
         cupom: true,
         formaPagamento: true,
@@ -196,7 +215,8 @@ export const getOrderById = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Pedido não encontrado." });
     }
 
-    res.status(200).json(order);
+    const [comOpcoes] = await comQuantidadeNasOpcoes([order]);
+    res.status(200).json(comOpcoes);
   } catch (error) {
     console.error("Erro ao buscar pedido:", error);
     res.status(500).json({ error: "Erro ao buscar pedido", details: error });
@@ -210,19 +230,28 @@ export const getAllOrdersByUserAndTenant = async (
   res: Response
 ) => {
   const { tenantSlug } = req.params;
-  const token = req.headers.authorization?.split(" ")[1];
 
-  if (!token) {
+  /**
+   * "MEUS PEDIDOS" — E O PIOR DOS DOZE, porque nao precisava de ataque.
+   *
+   * O filtro saia de `decoded.id`, reparseado do header. O token do cadastro
+   * publico da vitrine nao carrega `id`, e o Prisma 5 sem
+   * `strictUndefinedChecks` DESCARTA `where: { id_user: undefined }`: o
+   * cliente que acabava de se cadastrar na loja abria "meus pedidos" e
+   * recebia os pedidos de todos os outros clientes, com `user` incluido na
+   * resposta — nome, e-mail e telefone.
+   *
+   * Agora o `id` vem do usuario que o `verifyJWT` carregou do banco.
+   */
+  const chamador = (req as ExtendedRequest).user;
+
+  if (!chamador) {
     return res
       .status(401)
       .json({ error: "Token de autenticação não fornecido." });
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
-
     const tenant = await prisma.tenant.findUnique({
       where: { slug: tenantSlug },
     });
@@ -233,7 +262,7 @@ export const getAllOrdersByUserAndTenant = async (
 
     const orders = await prisma.order.findMany({
       where: {
-        id_user: decoded.id,
+        id_user: chamador.id,
         id_tenant: tenant.id,
       },
       include: {
@@ -262,7 +291,7 @@ export const getAllOrdersByUserAndTenant = async (
         user: true,
       },
     });
-    res.status(200).json(orders);
+    res.status(200).json(await comQuantidadeNasOpcoes(orders));
   } catch (error) {
     console.error("Erro ao buscar pedidos:", error);
 
@@ -327,16 +356,38 @@ export const createOrder = async (req: Request, res: Response) => {
       });
     }
 
+    /**
+     * QUEM E O CLIENTE — E O UNICO DOS DOZE PONTOS CUJA ROTA PODE NAO TER
+     * `verifyJWT`.
+     *
+     * Este controller e montado duas vezes: em `POST /admin/:tenantSlug/order`
+     * (painel, atras de `verifyJWT` + `exigirMembroDoTenant`) e em
+     * `POST /:tenantSlug/orders` (routes/orderRouter.ts), o checkout da
+     * vitrine, ABERTO DE PROPOSITO porque o cliente fecha pedido sem conta.
+     * Na rota aberta nao ha middleware e `req.user` nao existe.
+     *
+     * Por isso aqui ha dois caminhos, e nenhum deles usa `decoded.id`:
+     * quando o middleware rodou, vale o usuario que ele ja carregou do banco;
+     * quando nao rodou, o token e resolvido PELO E-MAIL, do mesmo jeito que o
+     * `verifyJWT` resolve. O `id` do payload nunca entra na consulta — com o
+     * token do cadastro antigo ele vem `undefined`, e `findUnique({ where:
+     * { id: undefined } })` estoura erro de argumento: o cliente recem-
+     * cadastrado caia no `catch`, virava convidado e levava 400 por nao ter
+     * mandado `guestInfo`. Nao fechava pedido nenhum.
+     */
     let user: { id: number; nome: string; telefone: string } | null = null;
-    if (token) {
+    const autenticado = (req as ExtendedRequest).user;
+    if (autenticado) {
+      user = autenticado;
+    } else if (token) {
       try {
         const decoded = jwt.verify(
           token,
           process.env.DEFAULT_TOKEN as string
-        ) as { id: number };
-        const userExists = await prisma.user.findUnique({
-          where: { id: decoded.id },
-        });
+        ) as { email?: string };
+        const userExists = decoded.email
+          ? await prisma.user.findUnique({ where: { email: decoded.email } })
+          : null;
         if (userExists) {
           user = userExists;
         }
@@ -371,7 +422,32 @@ export const createOrder = async (req: Request, res: Response) => {
     }
 
     let calculatedSubtotal = 0;
-    const orderProductsData = [];
+    /**
+     * Uma entrada por linha do pedido, ja resolvida contra o banco. Cada uma
+     * carrega as opcoes com QUANTAS unidades e por QUANTO cada unidade saiu —
+     * os dois numeros que a tabela nova grava e que a junção antiga nao tem
+     * onde guardar.
+     */
+    const linhasDoPedido: {
+      id_produto: number;
+      nome_produto: string;
+      preco_produto: number;
+      quantidade: number;
+      opcoes: {
+        id_complement: number;
+        quantidade: number;
+        preco_unitario: number;
+      }[];
+    }[] = [];
+    /**
+     * O consumo de estoque é montado AQUI, a partir do que já foi resolvido,
+     * e não por `consumoDoCarrinho(cart)` sobre o payload cru. Duas razões:
+     * o formato novo `{ id, quantidade }` não traz o `product` da opção que
+     * aquela função lê (um pedido com ele estourava TypeError e virava 500),
+     * e ela contava `item.qt` por opção — 2x bacon numa pizza dava baixa de
+     * UMA porção, o mesmo "2 virou 1" que esta feature existe para fechar.
+     */
+    const itensConsumo: ItemConsumo[] = [];
 
     for (const item of cart) {
       const product = await prisma.product.findUnique({
@@ -384,8 +460,87 @@ export const createOrder = async (req: Request, res: Response) => {
           .json({ error: `Produto com ID ${item.product.id} não encontrado.` });
       }
 
-      let itemPrice = item.product.preco;
-      const selectedComplements = item.product.selectedComplements ?? [];
+      // Entrada unica dos dois formatos (id repetido da loja antiga e
+      // {id, quantidade}): daqui para baixo so existe o formato agrupado.
+      const { escolhas: selectedComplements, invalidas } = agruparEscolhas(
+        item.product.selectedComplements ?? [],
+      );
+      if (invalidas > 0) {
+        return res.status(400).json({
+          error: "Um ou mais complementos selecionados são inválidos.",
+          details: { complementosInvalidos: invalidas },
+        });
+      }
+
+      /**
+       * AS REGRAS DO LOJISTA VALEM AQUI, ANTES DE QUALQUER ESCRITA.
+       *
+       * `min_escolha`, `max_escolha` e `max_por_opcao` existiam so na tela do
+       * painel: um grupo "escolha 2, ate 2 da mesma" deixou o cliente levar 4
+       * unidades. `validarEscolhas` e pura e ja sabia dizer isso desde a Task
+       * 4; faltava alguem chama-la.
+       *
+       * RODA SEMPRE, inclusive com a lista vazia — e assim que `min_escolha`
+       * passa a existir no servidor. Validar so quando o cliente escolheu
+       * alguma coisa deixaria o grupo obrigatorio ser pulado simplesmente nao
+       * mandando nada, que e a forma mais facil de burlar.
+       *
+       * Os grupos vem do PRODUTO e do TENANT: um id de opcao de outro produto
+       * — ou de outra loja — nao esta em grupo nenhum daqui e vira violacao.
+       * Grupo inativo fica de fora: ele nao cobra minimo nem oferece opcao.
+       */
+      const grupos = await prisma.complements.findMany({
+        where: {
+          id_tenant: tenant.id,
+          ativo: true,
+          products: { some: { id: product.id } },
+        },
+        select: {
+          id: true,
+          nome: true,
+          titulo: true,
+          min_escolha: true,
+          max_escolha: true,
+          max_por_opcao: true,
+          items: { select: { id: true, ativo: true } },
+        },
+      });
+
+      const violacoes = validarEscolhas(grupos, selectedComplements);
+      if (violacoes.length > 0) {
+        return res.status(400).json({
+          // A mensagem nomeia o grupo como o cliente o le no cardapio; sem
+          // isso ele leria "complemento 37" e nao saberia o que corrigir.
+          error: violacoes[0].mensagem,
+          details: { violacoes },
+        });
+      }
+
+      /**
+       * O PRECO DO ITEM E DO BANCO — AGORA O DO PRODUTO TAMBEM.
+       *
+       * Comeca em `product.preco`, a linha que este mesmo laco acabou de ler
+       * do banco, e nao em `item.product.preco`, que era um numero do corpo
+       * da requisicao.
+       *
+       * A VERSAO ANTERIOR DESTE COMENTARIO ESCONDIA O FURO: ela afirmava que
+       * esta conta era "a AUTORIDADE" e que "o total do carrinho nunca e
+       * aceito como veio". Era verdade so das OPCOES — a base do item vinha
+       * do navegador, e quem lesse o comentario parava de procurar
+       * exatamente onde estava o problema.
+       *
+       * ENTAO O ESCOPO AQUI E O ITEM, E SO ELE. O que ainda vem do corpo sem
+       * o servidor conferir: `shippingValue`, que entra inteiro em
+       * `finalPrice` e em `Order.shippingPrice`, e `changeFor`, que vira
+       * `Order.troco`. Repetir "a conta inteira" seria cometer de novo o
+       * exagero que este comentario veio consertar.
+       */
+      let itemPrice = product.preco;
+      const opcoesDaLinha: {
+        id_complement: number;
+        quantidade: number;
+        preco_unitario: number;
+      }[] = [];
 
       if (selectedComplements.length > 0) {
         // Buscar os complementos
@@ -410,33 +565,50 @@ export const createOrder = async (req: Request, res: Response) => {
           });
         }
 
+        const porId = new Map(complements.map((c) => [c.id, c]));
+
         /**
          * O preco de uma opcao vem da LIGACAO, nao do produto.
          *
          * Antes isto somava `complement.product.preco` direto, e com isso um
          * refrigerante incluso num combo era cobrado de novo aqui mesmo que
          * a loja o tivesse zerado — o servidor cobraria o que a vitrine nao
-         * mostrou. `somaDasOpcoes` resolve a heranca num lugar so.
+         * mostrou. `precoDaOpcao` resolve a heranca num lugar so, e o `??`
+         * dele preserva o ZERO deliberado.
          *
-         * Esta conta e a AUTORIDADE: o cliente manda os ids das opcoes, e os
-         * precos sao relidos do banco. O total do carrinho nunca e aceito
-         * como veio.
+         * VEZES A QUANTIDADE. `somaDasOpcoes` contava cada opcao UMA vez;
+         * depois que a Task 7 passou a agrupar os ids repetidos, "2x
+         * Cremosinho" chegava aqui como uma entrada so e era cobrado como 1x
+         * — calado, que e pior que o 400 de antes.
          */
-        itemPrice += somaDasOpcoes(complements);
+        for (const sc of selectedComplements) {
+          const complement = porId.get(sc.id)!;
+          const precoUnitario = precoDaOpcao(complement);
+          itemPrice += precoUnitario * sc.quantidade;
+          opcoesDaLinha.push({
+            id_complement: complement.id,
+            quantidade: sc.quantidade,
+            preco_unitario: precoUnitario,
+          });
+          // 2 pizzas com 2 bacons cada consomem 4 porcoes de bacon.
+          itensConsumo.push({
+            productId: complement.productId,
+            quantidade: item.qt * sc.quantidade,
+          });
+        }
       }
 
       calculatedSubtotal += itemPrice * item.qt;
+      itensConsumo.push({ productId: product.id, quantidade: item.qt });
 
-      orderProductsData.push({
-        nome_produto: item.product.nome,
-        preco_produto: item.product.preco,
+      linhasDoPedido.push({
+        id_produto: product.id,
+        // Do banco tambem: `nome_produto` e `preco_produto` sao o documento
+        // do que foi vendido, e vinham do corpo da requisicao.
+        nome_produto: product.nome,
+        preco_produto: product.preco,
         quantidade: item.qt,
-        product: {
-          connect: { id: product.id },
-        },
-        complements: {
-          connect: selectedComplements.map((sc) => ({ id: sc.id })),
-        },
+        opcoes: opcoesDaLinha,
       });
     }
 
@@ -485,9 +657,9 @@ export const createOrder = async (req: Request, res: Response) => {
       cupomId: cupomToUpdate?.id,
       tempo_estimado: tempo_estimado,
       is_retirada: is_retirada ?? false,
-      products: {
-        create: orderProductsData,
-      },
+      // As linhas do pedido NAO entram aninhadas aqui: cada uma e criada
+      // dentro da transacao para que o seu `id` volte, e e com esse id que a
+      // opcao e gravada na tabela nova.
       statuses: {
         create: {
           status: "received",
@@ -538,7 +710,6 @@ export const createOrder = async (req: Request, res: Response) => {
     // não precisa de atomicidade; segurar a transação aberta durante essa
     // leitura é o que faz uma transação interativa do Prisma estourar
     // timeout sob carga concorrente.
-    const itensConsumo = consumoDoCarrinho(cart);
     const fichas = await carregarFichas(
       tenant.id,
       itensConsumo.map((i) => i.productId)
@@ -550,12 +721,68 @@ export const createOrder = async (req: Request, res: Response) => {
     // pedidos concorrentes que tocam o mesmo insumo enfileiram
     // e podem facilmente ultrapassar o padrão do Prisma para transação
     // interativa (5s), abortando com P2028.
-    const order = await prisma.$transaction(
+    const criadoNaTransacao = await prisma.$transaction(
       async (tx) => {
         const criado = await tx.order.create({
           data: orderCreateData as Prisma.OrderCreateInput,
-          include: ORDER_INCLUDE,
+          select: { id: true },
         });
+
+        /**
+         * DUAL-WRITE: a opcao vai para as DUAS tabelas, na mesma transacao da
+         * linha do pedido.
+         *
+         * `Order_Product_Complement` e a ligacao de verdade — quantidade e
+         * preco congelado. `Order_Product.complements` (a junção implicita
+         * `_ComplementToOrder_Product`) tem unico em (A,B): A LINHA LEGADA E
+         * UMA SOMBRA SEM QUANTIDADE, UM PAR POR OPCAO. "2x Cremosinho"
+         * fisicamente nao cabe nela, entao leitor legado conta a menos e
+         * re-precifica durante a janela de migracao — ISSO E ESPERADO, NAO E
+         * BUG (desenho §7.2: degrada para 1 unidade, menos pior que erro).
+         *
+         * Nao "consertar" apagando a escrita legada: todo leitor ainda nao
+         * migrado (getOrderById, fechamento do balcao e, pior, a COMANDA DA
+         * COZINHA em services/impressao/pedidoParaNota.ts) mostraria o pedido
+         * SEM OPCAO NENHUMA, em silencio — e a cozinha montaria o lanche
+         * errado no unico lugar onde ninguem olha uma tela. Os leitores
+         * migram na Task 11; ate la e o dual-write que os mantem corretos.
+         *
+         * A tabela nova vai por SQL cru: o Prisma Client gerado nesta maquina
+         * ainda nao a conhece (`prisma generate` falha com EPERM aqui).
+         */
+        for (const linha of linhasDoPedido) {
+          const orderProduct = await tx.order_Product.create({
+            data: {
+              order: { connect: { id: criado.id } },
+              product: { connect: { id: linha.id_produto } },
+              nome_produto: linha.nome_produto,
+              preco_produto: linha.preco_produto,
+              quantidade: linha.quantidade,
+              // A sombra legada: um par por opcao distinta, sem quantidade.
+              complements: {
+                connect: linha.opcoes.map((o) => ({ id: o.id_complement })),
+              },
+            },
+            select: { id: true },
+          });
+
+          for (const opcao of linha.opcoes) {
+            // `quantidade` e a da OPCAO, nao a do produto, e e POR UNIDADE
+            // DO PRODUTO — nao o total da linha (2 pizzas x 2 bacons grava 2
+            // e 2, que sao quatro bacons). Os dois campos tem o mesmo nome e
+            // o mesmo tipo, a um nivel de distancia. E o
+            // `@default(1)` do schema torna a coluna opcional no create, o que
+            // faz um escritor distraido gravar 1 em silencio — que e o bug que
+            // esta feature existe para consertar.
+            await tx.$executeRawUnsafe(
+              `INSERT INTO "Order_Product_Complement" ("id_order_product", "id_complement", "quantidade", "preco_unitario") VALUES ($1, $2, $3, $4)`,
+              orderProduct.id,
+              opcao.id_complement,
+              opcao.quantidade,
+              opcao.preco_unitario
+            );
+          }
+        }
 
         if (cupomToUpdate) {
           await tx.cupons.update({
@@ -576,40 +803,82 @@ export const createOrder = async (req: Request, res: Response) => {
           );
         }
 
-        return criado;
+        // Relido aqui, ja com tudo gravado, porque o `create` acima nao
+        // devolve mais as linhas do pedido (elas nascem depois dele).
+        return tx.order.findUniqueOrThrow({
+          where: { id: criado.id },
+          include: ORDER_INCLUDE,
+        });
       },
       { timeout: 15000 }
     );
 
+    // As opcoes saem da tabela nova, com quantidade. Depois do commit: dentro
+    // da transacao o cliente global nao enxerga o que ela acabou de gravar.
+    //
+    // NUNCA LANCA. O pedido e o estoque ja foram gravados: um erro aqui viraria
+    // 500 para o cliente, que tentaria de novo e criaria um pedido duplicado
+    // com segunda baixa de estoque. Se a leitura falhar, responde com o dado
+    // legado que ja esta em maos (as opcoes, sem a quantidade).
+    let order: typeof criadoNaTransacao = criadoNaTransacao;
+    try {
+      [order] = await comQuantidadeNasOpcoes([criadoNaTransacao]);
+    } catch (erroDeLeitura) {
+      console.error(
+        `Pedido ${criadoNaTransacao.id} gravado; falha ao ler as opcoes com quantidade para a resposta:`,
+        erroDeLeitura
+      );
+    }
+
     // Socket depois do commit: emitir dentro da transação faria um
     // rollback deixar um pedido fantasma na tela da cozinha — o impresso
     // sairia, mas o pedido nunca teria existido no banco.
-    const io = req.app.get("socketio");
-    if (io) {
-      const roomName = `tenant-${tenant.id}`;
-      // Padroniza o campo user para sempre trazer os dados do cliente
-      const { order_user, ...orderToSend } = {
-        ...order,
-        user: order.user || order.order_user || null,
-      };
-      console.log("📡 Emitindo evento new_order para sala:", roomName);
-      console.log(
-        "📦 Dados do pedido (enviados no websocket):",
-        JSON.stringify(orderToSend, null, 2)
+    // NADA que rode depois do commit pode virar erro para o cliente: o pedido
+    // e o estoque ja foram gravados, e um 500 aqui faria o cliente repetir e
+    // duplicar. Mesmo padrao do `order_updated` em `updateOrderStatus`. Um
+    // adapter de socket fora do ar (`fetchSockets` rejeita) e o caso classico.
+    try {
+      const io = req.app.get("socketio");
+      if (io) {
+        const roomName = `tenant-${tenant.id}`;
+        // Padroniza o campo user para sempre trazer os dados do cliente
+        const { order_user, ...orderToSend } = {
+          ...order,
+          user: order.user || order.order_user || null,
+        };
+        console.log("📡 Emitindo evento new_order para sala:", roomName);
+        // EMITE PRIMEIRO. O `new_order` e o comportamento do produto: e ele
+        // que acende a tela da cozinha. O log e o contador de sockets abaixo
+        // sao diagnostico, e diagnostico nunca pode impedir o essencial —
+        // se `fetchSockets` rejeitasse antes do emit, o cliente receberia 201
+        // e ninguem prepararia o pedido.
+        io.to(roomName).emit("new_order", orderToSend);
+        console.log("✅ Evento new_order emitido com sucesso");
+
+        try {
+          console.log(
+            "📦 Dados do pedido (enviados no websocket):",
+            JSON.stringify(orderToSend, null, 2)
+          );
+          const socketsInRoom = await io.in(roomName).fetchSockets();
+          console.log(
+            `👥 Número de sockets na sala ${roomName}:`,
+            socketsInRoom.length
+          );
+        } catch (erroDeDiagnostico) {
+          console.error(
+            "Falha no diagnostico do socket (o evento ja saiu):",
+            erroDeDiagnostico
+          );
+        }
+      } else {
+        console.log("❌ Socket.IO não configurado, pulando emissão de evento.");
+      }
+    } catch (erroDoSocket) {
+      console.error(
+        `Pedido ${criadoNaTransacao.id} gravado; falha ao emitir new_order:`,
+        erroDoSocket
       );
-
-      // Verificar se há sockets na sala
-      const socketsInRoom = await io.in(roomName).fetchSockets();
-      console.log(
-        `👥 Número de sockets na sala ${roomName}:`,
-        socketsInRoom.length
-      );
-
-      io.to(roomName).emit("new_order", orderToSend);
-
-      console.log("✅ Evento new_order emitido com sucesso");
-    } else {
-      console.log("❌ Socket.IO não configurado, pulando emissão de evento.");
     }
 
     if (!user) {
@@ -717,7 +986,9 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     const updatedOrder = await prisma.$transaction(
       async (tx) => {
         const atualizado = await tx.order.update({
-          where: { id: Number(orderId) },
+          // `id_tenant` no `where`, e nao so o id: a trava da escrita nao
+          // pode depender de a checagem acima ter sido feita.
+          where: { id: Number(orderId), id_tenant: tenant.id },
           data: dataToUpdate,
         });
 
@@ -759,7 +1030,16 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
         });
 
         if (completo) {
-          const { order_user, ...resto } = completo;
+          // As opcoes com quantidade sao enfeite do payload; se a leitura
+          // falhar, o aviso sai com o dado legado — a copia velha na tela do
+          // painel seria pior.
+          let comOpcoes: typeof completo = completo;
+          try {
+            [comOpcoes] = await comQuantidadeNasOpcoes([completo]);
+          } catch (erroDeLeitura) {
+            console.error("Falha ao ler as opcoes do order_updated:", erroDeLeitura);
+          }
+          const { order_user, ...resto } = comOpcoes;
           io.to(`tenant-${tenant.id}`).emit("order_updated", {
             ...resto,
             user: completo.user || order_user || null,
@@ -775,10 +1055,13 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     }
 
     // Depois do commit, pelo mesmo motivo do socket: so da para avisar o
-    // iFood de algo que ja e verdade no nosso banco. notificarIfood nao
-    // lanca — falha de rede com o iFood nao pode desfazer a acao que o
-    // operador acabou de tomar no painel. Pedido de outra origem sai sem
-    // fazer nada.
+    // iFood de algo que ja e verdade no nosso banco. Pedido de outra origem
+    // sai sem fazer nada.
+    // ATENCAO: notificarIfood PODE lancar (o `findUnique` dele fica fora do
+    // `try` de la, e o banco pode falhar logo depois do commit do status).
+    // Por isso a chamada e protegida AQUI: a mudanca ja aconteceu, e um 500
+    // faria o operador achar que falhou e repetir a acao. Falha de rede com
+    // o iFood tambem nao desfaz o que o operador acabou de fazer.
     // O motivo vem do corpo porque so o operador sabe por que esta
     // cancelando, e o iFood penaliza a loja por motivo errado. Quando
     // nao vem, notificarIfood recusa o envio e registra - o cancelamento
@@ -786,7 +1069,14 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     const cancelamento = cancellationCode
       ? { codigo: String(cancellationCode), descricao: cancellationDescription ? String(cancellationDescription) : undefined }
       : undefined;
-    await notificarIfood(prisma, Number(orderId), cancelamento);
+    try {
+      await notificarIfood(prisma, Number(orderId), cancelamento);
+    } catch (erroDoIfood) {
+      console.error(
+        `Pedido ${orderId}: status atualizado, mas a notificacao ao iFood falhou:`,
+        erroDoIfood
+      );
+    }
 
     res.status(200).json(updatedOrder);
   } catch (error) {
@@ -884,7 +1174,8 @@ export const getGuestOrderByToken = async (req: Request, res: Response) => {
         .json({ error: "Este pedido pertence a um usuário registrado." });
     }
 
-    res.status(200).json(order);
+    const [comOpcoes] = await comQuantidadeNasOpcoes([order]);
+    res.status(200).json(comOpcoes);
   } catch (error) {
     console.error("Erro ao buscar pedido de convidado:", error);
     res.status(500).json({ error: "Erro ao buscar pedido", details: error });

@@ -6,6 +6,35 @@ import { filtroDeEstoque } from "../services/estoque/estoqueFechaCardapio";
 
 const prisma = new PrismaClient();
 
+/**
+ * Os grupos de complementos DESTA loja, ou `null` quando a lista tem algum
+ * que nao e dela.
+ *
+ * O id do grupo e global e chega pelo CORPO da requisicao, onde o middleware
+ * de rota nao alcanca. Sem esta conferencia, ligar o grupo do vizinho a um
+ * produto proprio levava as opcoes e os precos dele para o cardapio publico
+ * desta loja — e toda edicao que o vizinho fizesse no grupo aparecia aqui.
+ *
+ * Recusa a lista INTEIRA em vez de descartar o id alheio em silencio: a tela
+ * mostraria tres grupos marcados e o banco guardaria dois, e o lojista so
+ * descobriria pela reclamacao de um cliente. Mesma regra de
+ * `definirProdutosDoGrupo`.
+ */
+async function gruposDaLoja(
+  ids: number[],
+  idTenant: number
+): Promise<number[] | null> {
+  const unicos = [...new Set(ids)];
+  if (unicos.length === 0) return [];
+
+  const grupos = await prisma.complements.findMany({
+    where: { id: { in: unicos }, id_tenant: idTenant },
+    select: { id: true },
+  });
+
+  return grupos.length === unicos.length ? grupos.map((g) => g.id) : null;
+}
+
 // Obter Produtos por Tenant
 export const getProductsByTenant: RequestHandler = async (
   req: Request,
@@ -22,6 +51,9 @@ export const getProductsByTenant: RequestHandler = async (
           include: {
             category: true, // Inclui a categoria associada ao produto
             complements: {
+              // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+              // voltariam a depender do plano do Postgres.
+              orderBy: [{ ordem: "asc" }, { id: "asc" }],
               include: {
                 items: true, // Inclui os ITENS dentro de cada grupo
               },
@@ -77,6 +109,9 @@ export const getProductsByTenantActive: RequestHandler = async (
       include: {
         category: true,
         complements: {
+          // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+          // voltariam a depender do plano do Postgres.
+          orderBy: [{ ordem: "asc" }, { id: "asc" }],
           // Grupo desligado nao e oferecido. O painel sempre teve o
           // interruptor, mas sem este `where` desligar nao tirava nada do
           // cardapio — o cliente seguia vendo o grupo inteiro.
@@ -149,6 +184,9 @@ export const getProductById: RequestHandler = async (
       include: {
         category: true,
         complements: {
+          // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+          // voltariam a depender do plano do Postgres.
+          orderBy: [{ ordem: "asc" }, { id: "asc" }],
           where: { ativo: true },
           include: {
             items: {
@@ -258,6 +296,8 @@ export const createProduct: RequestHandler = async (
   }
 
   // Handle complementsGroupIds: ensure it's an array of numbers
+  // A conferencia de dono vem depois, em gruposDaLoja, assim que o tenant
+  // da rota estiver resolvido.
   let parsedComplementsGroupIds: number[] = [];
   if (complementsGroupIds && !isComplementProduct) {
     const ids = Array.isArray(complementsGroupIds)
@@ -291,6 +331,17 @@ export const createProduct: RequestHandler = async (
         .status(404)
         .json({ error: "Categoria não encontrada ou não pertence ao tenant." });
     }
+
+    const gruposDoProduto = await gruposDaLoja(
+      parsedComplementsGroupIds,
+      tenant.id
+    );
+    if (gruposDoProduto === null) {
+      return res.status(404).json({
+        error: "Um ou mais grupos de complementos não pertencem a esta loja.",
+      });
+    }
+    parsedComplementsGroupIds = gruposDoProduto;
 
     /**
      * DUPLICAR UM PRODUTO.
@@ -369,6 +420,9 @@ export const createProduct: RequestHandler = async (
         },
         include: {
           complements: {
+            // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+            // voltariam a depender do plano do Postgres.
+            orderBy: [{ ordem: "asc" }, { id: "asc" }],
             include: {
               items: {
                 include: {
@@ -451,9 +505,10 @@ export const deleteProduct: RequestHandler = async (
         .json({ error: "Produto não encontrado ou não pertence ao tenant." });
     }
 
-    // Deletar o produto
+    // Deletar o produto. O `id_tenant` repete a checagem acima dentro da
+    // propria escrita: apagar o produto de outra loja seria irreversivel.
     await prisma.product.delete({
-      where: { id: productId },
+      where: { id: productId, id_tenant: tenant.id },
     });
 
     res.status(200).json({ message: "Produto deletado com sucesso." });
@@ -544,8 +599,25 @@ export const updateProduct: RequestHandler = async (
     const dataToUpdate: any = {};
     if (nome) dataToUpdate.nome = nome;
     if (img) dataToUpdate.img = img;
-    if (id_category)
-      dataToUpdate.id_category = parseInt(id_category as string, 10);
+    if (id_category) {
+      const idCategoria = parseInt(id_category as string, 10);
+      /**
+       * A categoria tem de ser DESTA loja. A criacao ja conferia isso; a
+       * edicao nao, e o id da categoria e global: mandar o id de uma
+       * categoria alheia mudava a loja do produto por tabela, sumindo com
+       * ele do cardapio de quem o editou.
+       */
+      const categoriaDaLoja = await prisma.category.findFirst({
+        where: { id: idCategoria, id_tenant: tenant.id },
+        select: { id: true },
+      });
+      if (!categoriaDaLoja) {
+        return res
+          .status(404)
+          .json({ error: "Categoria não encontrada ou não pertence ao tenant." });
+      }
+      dataToUpdate.id_category = categoriaDaLoja.id;
+    }
     /**
      * Ausente nao mexe; presente grava — inclusive "0", que e preco valido.
      * `if (preco)` descartava o numero 0 vindo de um cliente JSON, e
@@ -574,9 +646,16 @@ export const updateProduct: RequestHandler = async (
         .map((id: string) => parseInt(id, 10))
         .filter((id: number) => !isNaN(id));
 
+      const grupos = await gruposDaLoja(parsedIds, tenant.id);
+      if (grupos === null) {
+        return res.status(404).json({
+          error: "Um ou mais grupos de complementos não pertencem a esta loja.",
+        });
+      }
+
       // Atualizar os grupos de complementos
       dataToUpdate.complements = {
-        set: parsedIds.map((id: number) => ({ id })),
+        set: grupos.map((id) => ({ id })),
       };
     }
 
@@ -590,13 +669,18 @@ export const updateProduct: RequestHandler = async (
 
     // Atualizar o produto no banco de dados
     const updatedProduct = await prisma.product.update({
-      where: { id: productId },
+      // `id_tenant` no `where`, e nao so o id: a trava da escrita nao pode
+      // depender de a checagem acima ter sido feita.
+      where: { id: productId, id_tenant: tenant.id },
       data: {
         ...body.data,
         complements: dataToUpdate.complements, // Incluir a atualização dos complementos
       },
       include: {
         complements: {
+          // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+          // voltariam a depender do plano do Postgres.
+          orderBy: [{ ordem: "asc" }, { id: "asc" }],
           include: {
             items: {
               include: {
@@ -657,7 +741,9 @@ export const toggleProductStatus: RequestHandler = async (
 
     // Alternar o status do produto
     const updatedProduct = await prisma.product.update({
-      where: { id: productId },
+      // `id_tenant` tambem aqui: desligar o produto do vizinho o tiraria do
+      // cardapio dele.
+      where: { id: productId, id_tenant: tenant.id },
       data: {
         ativo: !product.ativo, // Inverte o status atual
       },

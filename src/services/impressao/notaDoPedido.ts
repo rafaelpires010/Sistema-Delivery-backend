@@ -16,7 +16,12 @@ export type ItemDaNota = {
   quantidade: number;
   /** Preco do produto, sem as opcoes. */
   preco: string;
-  opcoes: { nome: string; preco: string }[];
+  /**
+   * `quantidade` e o TOTAL da opcao na linha (por unidade do produto vezes as
+   * unidades do produto) e `preco` o de UMA unidade — o mesmo par que o item
+   * tem acima.
+   */
+  opcoes: { nome: string; quantidade: number; preco: string }[];
   observacao?: string | null;
 };
 
@@ -157,8 +162,9 @@ export function linhasDaNota(
     }
 
     for (const opcao of item.opcoes) {
-      const rotulo = `  + 1x ${opcao.nome}`;
-      const preco = moeda(opcao.preco);
+      // "1x" polui uma comanda de 32 colunas: so aparece a partir de 2.
+      const rotulo = `  + ${opcao.quantidade > 1 ? `${opcao.quantidade}x ` : ""}${opcao.nome}`;
+      const preco = moeda(Number(opcao.preco) * opcao.quantidade);
       texto(
         rotulo.length + preco.length + 1 <= colunas
           ? rotulo + preco.padStart(colunas - rotulo.length)

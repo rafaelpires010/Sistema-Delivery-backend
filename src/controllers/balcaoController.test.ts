@@ -337,7 +337,8 @@ describe("venda de balcão", () => {
     // O preço do PRODUTO, sem as opções: a nota soma o adicional na linha
     // dele, como a do delivery faz.
     expect(linha.preco).toBe("28.90");
-    expect(linha.opcoes).toEqual([{ nome: "Bacon extra", preco: "6.00" }]);
+    // 1 bacon por hamburguer, 2 hamburgueres: a nota tem de dizer 2.
+    expect(linha.opcoes).toEqual([{ nome: "Bacon extra", quantidade: 2, preco: "6.00" }]);
     expect(res.body.observacao).toBe("sem cebola");
   });
 
@@ -511,7 +512,7 @@ describe("vendas do dia", () => {
     const res = await listar(tenant.slug);
     expect(res.statusCode).toBe(200);
     expect(res.body.vendas[0].cliente).toBe("Maria");
-    expect(res.body.vendas[0].itens[0].opcoes).toEqual([{ nome: "Bacon extra", preco: "6.00" }]);
+    expect(res.body.vendas[0].itens[0].opcoes).toEqual([{ nome: "Bacon extra", quantidade: 1, preco: "6.00" }]);
   });
 
   it("lista as vendas de hoje com o total somado", async () => {

@@ -3,8 +3,11 @@ import bcrypt from "bcrypt";
 import { prisma } from "./lib/prisma";
 
 // Seed idempotente: cria a role de super admin e o usuario admin inicial.
-// Reproduz exatamente o que signup({ admin: true }) faz em src/controllers/auth.ts,
-// para que o admin criado aqui seja equivalente a um criado pela API.
+//
+// Este e o UNICO caminho que concede o SUPER_ADMIN_ROLE. O POST /signup
+// aceitava `admin: true` no corpo e fazia o mesmo vinculo sem token nenhum;
+// esse ramo foi removido. Promover alguem a super admin agora exige acesso
+// ao banco, que e o nivel de autorizacao que a coisa sempre mereceu.
 //
 // Rodar com: npx prisma db seed
 
@@ -64,8 +67,8 @@ async function main() {
   });
   console.log(`  vinculo -> userRole(${user.id}, ${role.codigo})`);
 
-  // 4) ValoresFaturamento. signup({ admin: true }) cria esse registro junto,
-  // e as rotas /super-admin/faturamento/:userId leem dele.
+  // 4) ValoresFaturamento. O ramo removido do signup criava esse registro
+  // junto com a role; as rotas /super-admin/faturamento/:userId leem dele.
   const faturamento = await prisma.valoresFaturamento.upsert({
     where: { userId: user.id },
     update: {},

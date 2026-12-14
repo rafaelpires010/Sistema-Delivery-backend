@@ -87,15 +87,81 @@ model Order {
 }
 
 model Order_Product {
-  id            Int          @id @default(autoincrement())
-  order         Order        @relation(fields: [id_order], references: [id])
+  id            Int                        @id @default(autoincrement())
+  order         Order                      @relation(fields: [id_order], references: [id])
   id_order      Int
-  product       Product?     @relation(fields: [id_produto], references: [id])
+  product       Product?                   @relation(fields: [id_produto], references: [id])
   id_produto    Int?
   nome_produto  String
   preco_produto Float
+  /// Unidades DO PRODUTO nesta linha. Nao confundir com
+  /// `Order_Product_Complement.quantidade`, que tem o mesmo nome e o mesmo
+  /// tipo a um nivel de distancia dentro de `include: { opcoes: true }` e
+  /// conta unidades da OPCAO por unidade deste produto. O total de uma opcao
+  /// na linha e o produto dos dois.
   quantidade    Int
+  /// LEGADO, em vias de sair. Relacao m-n IMPLICITA (tabela
+  /// `_ComplementToOrder_Product`), cujo par (linha, opcao) e unico — e por
+  /// isso "2x Cremosinho" nao tem onde existir nela. Quem escreve e le hoje
+  /// ainda usa este campo; `opcoes` e o substituto.
+  ///
+  /// Fica no ar de proposito durante a janela de deploy (desenho §7.2/§7.6:
+  /// backend sobe antes da loja, e em deploy rolante instancias antigas
+  /// seguem lendo e escrevendo aqui). Derrubar a tabela junto com a criacao
+  /// da nova derrubaria o pedido dessas instancias no meio do rollout.
+  /// A migration que a remove vem depois que os controllers migrarem.
   complements   Complement[]
+  /// A ligacao de verdade, com quantidade e preco congelado.
+  opcoes        Order_Product_Complement[]
+}
+
+/// A ligacao entre a linha do pedido e a opcao escolhida, explicita.
+///
+/// Explicita porque a implicita (`Order_Product.complements`) nao tem onde
+/// guardar QUANTAS unidades daquela opcao a linha leva: o par e unico, entao
+/// "2x Cremosinho" so podia ser expresso repetindo o id no payload — e o
+/// `findMany({ where: { id: { in: [7, 7] } } })` do checkout devolve UMA
+/// linha, a comparacao de tamanho falha, e o pedido inteiro toma 400.
+///
+/// `preco_unitario` congela o preco RESOLVIDO no momento do pedido. Hoje o
+/// valor das opcoes so existe dentro do total do pedido; um reajuste de preco
+/// faz um pedido antigo deixar de fechar a conta. Congelado, o pedido vira o
+/// documento do que foi vendido, que e o que um pedido e.
+model Order_Product_Complement {
+  id               Int           @id @default(autoincrement())
+  orderProduct     Order_Product @relation(fields: [id_order_product], references: [id], onDelete: Cascade)
+  id_order_product Int
+  complement       Complement    @relation(fields: [id_complement], references: [id], onDelete: Cascade)
+  id_complement    Int
+  /// Quantas unidades DESTA opcao POR UNIDADE DO PRODUTO — NAO o total da
+  /// linha. Para o total, MULTIPLIQUE por `Order_Product.quantidade`.
+  ///
+  /// 2 pizzas com 2 bacons cada gravam `Order_Product.quantidade = 2` e
+  /// `Order_Product_Complement.quantidade = 2`, e sao QUATRO bacons. Quem
+  /// imprimir "2x" a partir desta coluna sozinha manda a cozinha montar
+  /// metade do pedido. E a mesma leitura de `preco_unitario` logo abaixo: o
+  /// preco de UMA unidade, que entra no preco do ITEM antes de o item ser
+  /// multiplicado pela quantidade do produto.
+  ///
+  /// Default 1 para que um escritor que ainda nao conhece a coluna grave a
+  /// leitura antiga ("escolhida uma vez") em vez de zero unidades.
+  quantidade       Int           @default(1)
+  /// O preco de UMA unidade, ja resolvido: `Complement.precoNoGrupo` quando
+  /// ha um (inclusive ZERO, que diz "ja esta paga no combo"), senao o preco
+  /// do produto da opcao. Depois de gravado nao acompanha reajuste.
+  ///
+  /// CUIDADO AO LER HISTORICO: em linha criada pelo checkout isto e o que o
+  /// cliente pagou; em linha backfillada (pedido anterior a esta tabela) e o
+  /// que a opcao custa HOJE. Nada marca qual e qual. Quem le historico usa
+  /// `Order.preco` e `Order_Product.preco_produto` como autoridade do total e
+  /// NAO recalcula total antigo a partir desta tabela.
+  preco_unitario   Float
+
+  /// A mesma opcao aparece UMA vez por linha, com quantidade — nunca duas
+  /// linhas. E a regra que substitui o id repetido no payload.
+  @@unique([id_order_product, id_complement])
+  /// Sem isto apagar um Complement faz seq scan aqui (FK nao e indexada sozinha).
+  @@index([id_complement])
 }
 
 model Order_Status {
@@ -294,14 +360,19 @@ model Complements {
   /// pareceria equivalente, mas renomear o grupo depois deixaria o texto do
   /// cliente congelado no nome antigo, sem ninguem notar.
   titulo             String?
-  /// Quantas OPCOES DIFERENTES o cliente escolhe neste grupo.
+  /// Quantas UNIDADES, somadas, o cliente leva neste grupo (minimo e maximo).
+  /// Decisao do lojista em 2026-12-04: "max 2 com ate 2 da mesma" e dois itens
+  /// no total, e os dois podem ser iguais. A leitura antiga, "opcoes
+  /// DIFERENTES", era a que o painel contradizia, e foi assim que um grupo
+  /// "escolha 2" deixou passar 4. `null` em min = 0; `null` em max = sem teto.
+  /// Validado no servidor por `services/pedido/validarEscolhas.ts`.
   min_escolha        Int?
   max_escolha        Int?
   /// Quantas vezes a MESMA opcao pode ser levada: 2 Coca-Colas iguais.
   ///
-  /// E diferente de `max_escolha`, que conta opcoes distintas. Um grupo
-  /// "escolha ate 3 refrigerantes" com repeticao permite 3x Coca; sem
-  /// repeticao, exige tres sabores diferentes.
+  /// E um sub-limite de `max_escolha`, que conta unidades no total. Um grupo
+  /// "escolha ate 3 refrigerantes" com max_por_opcao 3 permite 3x Coca; com
+  /// max_por_opcao 1, exige tres sabores diferentes.
   ///
   /// `null` ou 1 = sem repeticao. O item (`Complement.max_escolha`) pode
   /// sobrescrever caso um dia haja tela para isso; hoje o grupo e quem manda.
@@ -310,9 +381,19 @@ model Complements {
   /// vez de lista compacta. Preco, estoque, comanda e regras de escolha
   /// continuam identicos aos de qualquer grupo.
   destaque           Boolean   @default(false)
+  /// Posicao do grupo na pagina do produto, decidida pelo lojista.
+  ///
+  /// Sem a coluna a ordem era a que o Postgres devolvia — na pratica a de
+  /// criacao — e o lojista nao tinha como pedir "o ponto da carne antes do
+  /// bacon extra". O default ZERO deixa todo grupo existente empatado, e o
+  /// desempate por `id` na leitura reproduz EXATAMENTE a ordem de hoje: loja
+  /// nenhuma muda ate alguem arrastar algo.
+  ordem              Int       @default(0)
   ifoodOptionGroupId String?
   products           Product[]
   items              Complement[]
+
+  @@index([id_tenant, ordem])
 }
 
 model Complement {
@@ -343,10 +424,12 @@ model Complement {
   /// (`Order.preco`, `Order_Product.preco_produto`) e Float neste schema.
   /// Uma ilha de Decimal aqui so adicionaria conversao em cada uso sem
   /// resolver o problema de fundo, que e o tipo do pedido inteiro.
-  precoNoGrupo  Float?
-  complements   Complements     @relation(fields: [complementsId], references: [id], onDelete: Cascade)
-  product       Product         @relation(fields: [productId], references: [id])
-  orderProducts Order_Product[]
+  precoNoGrupo   Float?
+  complements    Complements                @relation(fields: [complementsId], references: [id], onDelete: Cascade)
+  product        Product                    @relation(fields: [productId], references: [id])
+  /// LEGADO: o outro lado da relacao implicita. Ver Order_Product.complements.
+  orderProducts  Order_Product[]
+  opcoesDePedido Order_Product_Complement[]
 }
 
 model Category {

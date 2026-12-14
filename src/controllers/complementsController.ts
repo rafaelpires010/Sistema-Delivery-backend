@@ -34,6 +34,27 @@ function textoOuNulo(valor: unknown): string | null {
   return texto === "" ? null : texto;
 }
 
+/**
+ * `max_escolha` que a ESCRITA aceita: inteiro maior que zero (numero ou texto
+ * numerico). Devolve `undefined` para o que nao e.
+ *
+ * So guarda a entrada de dado NOVO. A leitura (`validarEscolhas`) continua
+ * tratando dado velho e ruim (<= 0, nao inteiro) como "sem teto": nao
+ * unificar, uma recusa na leitura derrubaria pedido legitimo.
+ */
+function maximoValido(valor: unknown): number | undefined {
+  const n =
+    typeof valor === "number"
+      ? valor
+      : typeof valor === "string" && /^\s*\d+\s*$/.test(valor)
+        ? Number(valor)
+        : NaN;
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+const ERRO_MAXIMO =
+  "max_escolha deve ser um número inteiro maior que zero (o máximo de unidades do grupo).";
+
 // Criar um novo grupo de complementos
 export const createComplementsGroup = async (req: Request, res: Response) => {
   const {
@@ -49,6 +70,14 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
     return res.status(400).json({ error: "Slug do tenant é obrigatório" });
   }
 
+  // Ausente (undefined, null ou "") mantem o padrao 1; presente tem de valer.
+  const maximoAusente =
+    max_escolha === undefined || max_escolha === null || max_escolha === "";
+  const maximo = maximoAusente ? 1 : maximoValido(max_escolha);
+  if (maximo === undefined) {
+    return res.status(400).json({ error: ERRO_MAXIMO });
+  }
+
   try {
     // Buscar o tenant pelo slug
     const tenant = await prisma.tenant.findUnique({
@@ -59,14 +88,31 @@ export const createComplementsGroup = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Tenant não encontrado." });
     }
 
+    // Grupo novo entra no FIM da ordem do lojista: maior `ordem` da loja + 1
+    // (1 se nao ha grupos; o reordenar grava 1..n). Sem isso o default 0 faria
+    // o grupo novo pular para o topo, acima de tudo que o lojista posicionou.
+    //
+    // Corrida CONHECIDA E ACEITA: dois grupos criados no mesmo instante podem
+    // calcular a mesma `ordem`. Tudo bem: o empate cai no desempate por `id`
+    // que toda listagem ja aplica, os dois ficam no fim em ordem de criacao e
+    // o proximo arrastar resolve. NAO "conserte" com transacao/lock: nao compra
+    // nada (a leitura do max nao trava insercoes concorrentes sem isolamento
+    // serializavel) e so adiciona custo e retentativas.
+    const { _max } = await prisma.complements.aggregate({
+      where: { id_tenant: tenant.id },
+      _max: { ordem: true },
+    });
+    const proximaOrdem = (_max.ordem ?? 0) + 1;
+
     const newComplementsGroup = await prisma.complements.create({
       data: {
         nome,
+        ordem: proximaOrdem,
         // Vazio vira `null`: null significa "use o nome", e string vazia
         // deixaria o cliente lendo um titulo em branco.
         titulo: textoOuNulo(titulo),
         min_escolha: min_escolha ? parseInt(min_escolha) : 0,
-        max_escolha: max_escolha ? parseInt(max_escolha) : 1,
+        max_escolha: maximo,
         max_por_opcao: repeticao(max_por_opcao),
         // Formulario manda booleano como string; so "true" liga.
         destaque: destaque === true || destaque === "true",
@@ -110,6 +156,9 @@ export const getAllComplementsGroups = async (req: Request, res: Response) => {
       where: {
         id_tenant: tenant.id,
       },
+      // `id` como desempate: sem segundo criterio, grupos de mesma ordem
+      // voltariam a depender do plano do Postgres.
+      orderBy: [{ ordem: "asc" }, { id: "asc" }],
       include: {
         items: {
           include: {
@@ -195,6 +244,11 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
   const { groupId, tenantSlug } = req.params;
   const { nome, titulo, min_escolha, max_escolha, max_por_opcao, destaque, ativo } = req.body;
 
+  // Ausente nao mexe; presente (inclusive null e "") tem de ser inteiro > 0.
+  if (max_escolha !== undefined && maximoValido(max_escolha) === undefined) {
+    return res.status(400).json({ error: ERRO_MAXIMO });
+  }
+
   const dataToUpdate: any = {};
   if (nome) dataToUpdate.nome = nome;
   // Presente (inclusive "") grava; ausente nao mexe. E assim que se LIMPA o
@@ -208,7 +262,7 @@ export const updateComplementsGroup = async (req: Request, res: Response) => {
   if ("destaque" in req.body)
     dataToUpdate.destaque = destaque === true || destaque === "true";
   if (max_escolha !== undefined)
-    dataToUpdate.max_escolha = parseInt(max_escolha);
+    dataToUpdate.max_escolha = maximoValido(max_escolha);
   if (ativo !== undefined) dataToUpdate.ativo = ativo;
 
   try {
@@ -440,5 +494,84 @@ export const definirProdutosDoGrupo = async (req: Request, res: Response) => {
       error: "Falha ao salvar os produtos deste grupo.",
       detalhe: (e as Error).message,
     });
+  }
+};
+
+/**
+ * Reordena os grupos de complementos do tenant.
+ *
+ * Recebe a lista de ids NA ORDEM desejada e grava a posicao de cada um. A
+ * lista inteira, e nao "mova o grupo X para a posicao 3": com duas pessoas
+ * mexendo, posicoes relativas se embaralham, enquanto uma lista completa
+ * descreve o resultado sem ambiguidade.
+ *
+ * A ordem importa para o cliente: "ponto da carne" vem antes de "bacon
+ * extra" porque a ordem e a conversa.
+ *
+ * Tudo numa transacao: metade das posicoes gravadas deixaria a pagina do
+ * produto numa ordem que ninguem escolheu.
+ */
+export const reordenarGrupos = async (req: Request, res: Response) => {
+  const { tenantSlug } = req.params;
+  const { ids } = req.body as { ids?: unknown };
+
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ error: "Envie a lista de ids na ordem desejada." });
+  }
+
+  const numeros = ids.map((i) => Number(i));
+  if (numeros.some((n) => !Number.isInteger(n))) {
+    return res.status(400).json({ error: "A lista deve conter apenas ids." });
+  }
+  if (new Set(numeros).size !== numeros.length) {
+    return res.status(400).json({ error: "A lista tem ids repetidos." });
+  }
+
+  try {
+    const tenant = await prisma.tenant.findUnique({ where: { slug: tenantSlug } });
+    if (!tenant) return res.status(404).json({ error: "Tenant not found" });
+
+    const doTenant = await prisma.complements.findMany({
+      where: { id_tenant: tenant.id },
+      select: { id: true },
+    });
+    const conhecidos = new Set(doTenant.map((g) => g.id));
+
+    /**
+     * A lista precisa cobrir TODOS os grupos da loja. Recebendo um
+     * subconjunto, os de fora ficariam com a ordem antiga e poderiam colidir
+     * com as novas posicoes — a pagina do produto sairia numa ordem que
+     * ninguem pediu.
+     */
+    if (numeros.some((n) => !conhecidos.has(n))) {
+      return res
+        .status(400)
+        .json({ error: "A lista tem grupo inexistente ou de outra loja." });
+    }
+    if (numeros.length !== doTenant.length) {
+      return res.status(409).json({
+        error:
+          "A lista nao cobre todos os grupos da loja. Recarregue a tela: algum foi criado ou removido enquanto voce reordenava.",
+      });
+    }
+
+    await prisma.$transaction(
+      numeros.map((id, indice) =>
+        prisma.complements.update({
+          // `id_tenant` tambem na escrita, e nao so na conferencia acima.
+          where: { id, id_tenant: tenant.id },
+          data: { ordem: indice + 1 },
+        })
+      )
+    );
+
+    const grupos = await prisma.complements.findMany({
+      where: { id_tenant: tenant.id },
+      orderBy: [{ ordem: "asc" }, { id: "asc" }],
+    });
+    return res.json(grupos);
+  } catch (error) {
+    console.error("Erro ao reordenar grupos:", error);
+    return res.status(500).json({ error: "Erro ao reordenar grupos." });
   }
 };

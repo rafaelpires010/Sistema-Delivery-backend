@@ -174,9 +174,12 @@ export const editarFormaPagamento = async (req: Request, res: Response) => {
       });
     }
 
+    // `tenantId` no `where`, e nao so o id: a trava da escrita nao pode
+    // depender de a checagem acima ter sido feita.
     const formaPagamentoAtualizada = await prisma.formasPagamento.update({
       where: {
         id: Number(formaPagamentoId),
+        tenantId: tenant.id,
       },
       data: {
         nome,
@@ -243,6 +246,7 @@ export const deletarFormaPagamento = async (req: Request, res: Response) => {
       const formaPagamentoDesativada = await prisma.formasPagamento.update({
         where: {
           id: Number(formaPagamentoId),
+          tenantId: tenant.id,
         },
         data: {
           ativo: false,
@@ -257,9 +261,11 @@ export const deletarFormaPagamento = async (req: Request, res: Response) => {
     }
 
     // Se não houver vendas ou pedidos, deleta completamente
+    // O `tenantId` repete a checagem acima dentro da propria escrita.
     await prisma.formasPagamento.delete({
       where: {
         id: Number(formaPagamentoId),
+        tenantId: tenant.id,
       },
     });
 
@@ -309,6 +315,7 @@ export const toggleFormaPagamentoStatus = async (
     const formaPagamentoAtualizada = await prisma.formasPagamento.update({
       where: {
         id: Number(formaPagamentoId),
+        tenantId: tenant.id,
       },
       data: {
         ativo: !formaPagamento.ativo,

@@ -210,9 +210,10 @@ export const deleteCampanha: RequestHandler = async (
         .json({ error: "Campanha não encontrada ou não pertence ao tenant." });
     }
 
-    // Deletar o produto
+    // Deletar a campanha. O `tenantId` repete a checagem acima dentro da
+    // propria escrita: apagar a campanha de outra loja seria irreversivel.
     await prisma.campanhas.delete({
-      where: { id: campanhaId },
+      where: { id: campanhaId, tenantId: tenant.id },
     });
 
     res.status(200).json({ message: "Campanha deletada com sucesso." });
@@ -266,14 +267,37 @@ export const updateCampanha: RequestHandler = async (
         .json({ error: "Campanha não encontrada ou não pertence ao tenant." });
     }
 
+    /**
+     * O cupom trocado tem de ser DESTA loja.
+     *
+     * `createCampanha` ja conferia isso; a edicao nao, e o id do cupom e
+     * global. Apontar a campanha para o cupom do vizinho dava ao cliente
+     * desta loja um desconto que sai do bolso dele.
+     */
+    let cupomId = campanha.cupomId;
+    if (req.body.cupomId) {
+      const idCupom = parseInt(req.body.cupomId as string, 10);
+      if (isNaN(idCupom)) {
+        return res.status(400).json({ error: "ID do cupom inválido." });
+      }
+      const cupom = await prisma.cupons.findFirst({
+        where: { id: idCupom, tenantId: tenant.id },
+        select: { id: true },
+      });
+      if (!cupom) {
+        return res
+          .status(404)
+          .json({ error: "Cupom não encontrado ou não pertence ao tenant." });
+      }
+      cupomId = cupom.id;
+    }
+
     // Prepara os dados para atualização
     const data = {
       nome: nome ?? campanha.nome,
       img: img ? img : campanha.img,
       descricao: descricao ?? campanha.descricao,
-      cupomId: req.body.cupomId
-        ? parseInt(req.body.cupomId as string, 10)
-        : campanha.cupomId,
+      cupomId,
       ativo: req.body.ativo ?? campanha.ativo,
     };
 
@@ -285,9 +309,10 @@ export const updateCampanha: RequestHandler = async (
         .json({ error: "Dados inválidos", details: body.error.issues });
     }
 
-    // Atualizar o produto no banco de dados
+    // Atualizar a campanha. `tenantId` no `where`, e nao so o id: a trava
+    // da escrita nao pode depender de a checagem acima ter sido feita.
     const updatedCampanha = await prisma.campanhas.update({
-      where: { id: campanhaId },
+      where: { id: campanhaId, tenantId: tenant.id },
       data: body.data,
     });
 

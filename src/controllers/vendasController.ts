@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
-import jwt from "jsonwebtoken";
+import { ExtendedRequest } from "../types/extended-request";
 
 const prisma = new PrismaClient();
 
@@ -113,13 +113,31 @@ export const alteraStatusVenda = async (req: Request, res: Response) => {
       });
     }
 
+    /**
+     * A loja sai do SLUG, e nao da venda.
+     *
+     * Repetir `tenantId: venda.tenantId` no `update` nao protegeria de nada:
+     * a venda acabou de ser lida com esse mesmo filtro, entao o predicado e
+     * verdadeiro por construcao. Resolver a loja pelo slug primeiro da um
+     * segundo dado INDEPENDENTE para cruzar — que e o que mantem a tranca
+     * fechada se um dia a rota for remontada sem o middleware.
+     */
+    const tenant = await prisma.tenant.findUnique({
+      where: { slug: tenantSlug },
+      select: { id: true },
+    });
+
+    if (!tenant) {
+      return res.status(404).json({
+        error: "Venda não encontrada",
+      });
+    }
+
     // Verifica se a venda existe e pertence ao tenant
     const venda = await prisma.venda.findFirst({
       where: {
         id: Number(vendaId),
-        tenant: {
-          slug: tenantSlug,
-        },
+        tenantId: tenant.id,
       },
     });
 
@@ -129,10 +147,10 @@ export const alteraStatusVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda
     const vendaAtualizada = await prisma.venda.update({
       where: {
         id: Number(vendaId),
+        tenantId: tenant.id,
       },
       data: {
         status,
@@ -180,19 +198,26 @@ export const confirmaVenda = async (req: Request, res: Response) => {
   try {
     const { tenantSlug, orderId } = req.params;
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    /**
+     * O OPERADOR E QUEM CHAMA.
+     *
+     * O filtro saia de `decoded.id`, reparseado do header. Com o token do
+     * cadastro publico, que nao carrega `id`, o Prisma 5 sem
+     * `strictUndefinedChecks` descartava `userId` e o `findFirst` devolvia um
+     * membro QUALQUER da loja: a venda era confirmada em nome de outra
+     * pessoa, sem o chamador ter vinculo nenhum com o tenant.
+     *
+     * O `verifyJWT` da rota ja respondeu 401 se o token faltava ou nao valia.
+     */
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ error: "Token não fornecido" });
     }
-
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
 
     // Busca o userTenant do operador
     const userTenant = await prisma.userTenant.findFirst({
       where: {
-        userId: decoded.id,
+        userId: chamador.id,
         tenant: {
           slug: tenantSlug,
         },
@@ -219,10 +244,13 @@ export const confirmaVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda e o operador
+    // `tenantId` tambem no `where`, e nao so o pedido — e o do vinculo do
+    // CHAMADOR (`userTenant`, resolvido pelo slug la em cima), que e um dado
+    // independente da venda que esta sendo escrita.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         orderId: Number(orderId),
+        tenantId: userTenant.tenantId,
       },
       data: {
         status: "ACEITO",
@@ -271,19 +299,17 @@ export const cancelarVenda = async (req: Request, res: Response) => {
   try {
     const { tenantSlug, id } = req.params;
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
+    // Mesmo conserto do `confirmaVenda`: o operador e o usuario que o
+    // `verifyJWT` carregou do banco, nunca o `id` do payload.
+    const chamador = (req as ExtendedRequest).user;
+    if (!chamador) {
       return res.status(401).json({ error: "Token não fornecido" });
     }
-
-    const decoded = jwt.verify(token, process.env.DEFAULT_TOKEN as string) as {
-      id: number;
-    };
 
     // Busca o userTenant do operador
     const userTenant = await prisma.userTenant.findFirst({
       where: {
-        userId: decoded.id,
+        userId: chamador.id,
         tenant: {
           slug: tenantSlug,
         },
@@ -317,10 +343,13 @@ export const cancelarVenda = async (req: Request, res: Response) => {
       });
     }
 
-    // Atualiza o status da venda para CANCELADA
+    // `tenantId` tambem no `where`: cancelar a venda do vizinho mexeria no
+    // caixa dele. Vem do vinculo do CHAMADOR, nao da venda — assim o
+    // predicado nao e verdadeiro por construcao.
     const vendaAtualizada = await prisma.venda.update({
       where: {
         id: Number(id),
+        tenantId: userTenant.tenantId,
       },
       data: {
         status: "CANCELADA",

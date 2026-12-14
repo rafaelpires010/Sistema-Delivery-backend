@@ -1,4 +1,5 @@
 import { prisma } from "../../lib/prisma";
+import { opcoesDaLinha, opcoesPorLinha } from "../pedido/opcoesDoPedido";
 import type { PedidoParaNota } from "./notaDoPedido";
 
 /**
@@ -35,11 +36,12 @@ const SELECAO = {
   },
   products: {
     select: {
+      id: true,
       nome_produto: true,
       quantidade: true,
       preco_produto: true,
       complements: {
-        select: { precoNoGrupo: true, product: { select: { nome: true, preco: true } } },
+        select: { id: true, precoNoGrupo: true, product: { select: { nome: true, preco: true } } },
       },
     },
   },
@@ -80,6 +82,10 @@ export async function carregarPedidoParaNota(
   // inclusive o nome digitado no balcao. A esteira ja le os dois assim.
   const quem = pedido.user ?? pedido.order_user ?? null;
 
+  // A quantidade da opcao vive na tabela nova; a relacao `complements` acima
+  // e a SOMBRA legada, usada so quando a nova nao tem nada da linha.
+  const novas = await opcoesPorLinha(pedido.products.map((p) => p.id));
+
   return {
     id: pedido.id,
     origem: pedido.origem,
@@ -97,9 +103,13 @@ export async function carregarPedidoParaNota(
       nome: p.nome_produto,
       quantidade: p.quantidade,
       preco: p.preco_produto.toFixed(2),
-      opcoes: p.complements.map((c) => ({
-        nome: c.product.nome,
-        preco: (c.precoNoGrupo ?? c.product.preco).toFixed(2),
+      // `o.quantidade` e POR UNIDADE do produto; a cozinha le o TOTAL da
+      // linha (3 pizzas com 2 bacons cada sao 6 bacons), e o preco impresso
+      // e o congelado no fechamento, nao o de hoje.
+      opcoes: opcoesDaLinha(novas.get(p.id), p.complements).map((o) => ({
+        nome: o.nome,
+        quantidade: o.quantidade * p.quantidade,
+        preco: o.preco_unitario.toFixed(2),
       })),
     })),
     subtotal: pedido.subtotal.toFixed(2),

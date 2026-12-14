@@ -77,4 +77,55 @@ describe("consumoDoCarrinho", () => {
       { productId: 3, quantidade: 3 },
     ]);
   });
+
+  it("duas unidades de uma opcao baixam duas do insumo", () => {
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 }, quantidade: 2 }] }, qt: 1 },
+    ]);
+    expect(r).toEqual([
+      { productId: 1, quantidade: 1 },
+      { productId: 2, quantidade: 2 },
+    ]);
+  });
+
+  it("multiplica pela quantidade do item tambem", () => {
+    // 2 pizzas x 2 bacons = 4
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 }, quantidade: 2 }] }, qt: 2 },
+    ]);
+    expect(r).toEqual([
+      { productId: 1, quantidade: 2 },
+      { productId: 2, quantidade: 4 },
+    ]);
+  });
+
+  it("id repetido sem quantidade continua somando como hoje", () => {
+    // NAO-REGRESSAO DO BALCAO, com o caso real dele: ele repete o id em vez de
+    // passar quantidade, E vende mais de uma unidade do produto. `qt: 1` nao
+    // serviria de trava — com uma unidade as formulas erradas dao o mesmo
+    // numero da certa, entao o teste passaria com a conta trocada.
+    const r = consumoDoCarrinho([
+      {
+        product: {
+          id: 1,
+          selectedComplements: [{ product: { id: 2 } }, { product: { id: 2 } }],
+        },
+        qt: 2,
+      },
+    ]);
+    const total = r
+      .filter((x) => x.productId === 2)
+      .reduce((a, x) => a + x.quantidade, 0);
+    expect(total).toBe(4);
+  });
+
+  it("quantidade ausente vale 1", () => {
+    const r = consumoDoCarrinho([
+      { product: { id: 1, selectedComplements: [{ product: { id: 2 } }] }, qt: 3 },
+    ]);
+    expect(r).toEqual([
+      { productId: 1, quantidade: 3 },
+      { productId: 2, quantidade: 3 },
+    ]);
+  });
 });

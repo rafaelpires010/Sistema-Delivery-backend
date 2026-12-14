@@ -123,7 +123,7 @@ function notaDeTeste(colunas: number) {
           nome: "Lanche de teste",
           quantidade: 2,
           preco: "20.00",
-          opcoes: [{ nome: "Opcao de teste", preco: "2.50" }],
+          opcoes: [{ nome: "Opcao de teste", quantidade: 1, preco: "2.50" }],
         },
       ],
       subtotal: "45.00",
